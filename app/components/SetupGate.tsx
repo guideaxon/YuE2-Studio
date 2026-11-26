@@ -964,7 +964,7 @@ export const SetupGate: React.FC<{
   // counted.
   const [starting, setStarting] = useState(false);
   // The start screen's statistics checkbox: checked, and sent with the first download (it counts as seen).
-  const [telemetryOn, setTelemetryOn] = useState(true);
+  const [telemetryOn, setTelemetryOn] = useState(false);
   const [telemetryPreview, setTelemetryPreview] = useState(false);
   const download = async (ids: string[] | null = chosenIds) => {
     if (!ids || starting) return;
