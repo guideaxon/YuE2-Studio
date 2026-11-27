@@ -26,6 +26,8 @@ $engineBuildRoot = if ($env:YUE_ENGINE_BUILD_ROOT) { $env:YUE_ENGINE_BUILD_ROOT 
 # instead of all of ggml and its CUDA kernels.
 $engineWorktree = Join-Path $engineBuildRoot 'yue2-engine'
 $shippedTargets = @('yue-server')
+# This fork's patches to the pinned engine source, applied by Sync-PinnedSource (see fork-upstream.md).
+$script:enginePatches = @(Get-ChildItem -Path (Join-Path $repoRoot 'engines\patches\yue2-cpp') -Filter '*.patch' -File -ErrorAction SilentlyContinue | Sort-Object Name)
 
 function Test-CudaToolchain {
     $nvcc = Get-Command nvcc -ErrorAction SilentlyContinue
@@ -58,6 +60,13 @@ function Resolve-RuntimeBackend {
 }
 
 function Get-VcVars64 {
+    # YUE_VCVARS64 names the vcvars64.bat to build with instead of the newest Visual Studio. Needed when the newest
+    # MSVC is one this CUDA toolkit's nvcc cannot parse (cudafe++ dies with ACCESS_VIOLATION on MSVC 14.52 with
+    # CUDA 13.2): point it at an MSVC 14.4x install, e.g. Visual Studio 2022 Build Tools.
+    if (-not [string]::IsNullOrWhiteSpace($env:YUE_VCVARS64)) {
+        if (-not (Test-Path -LiteralPath $env:YUE_VCVARS64 -PathType Leaf)) { throw "YUE_VCVARS64 is set but is not a file: $env:YUE_VCVARS64" }
+        return $env:YUE_VCVARS64
+    }
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (-not (Test-Path $vswhere)) { throw 'vswhere.exe was not found; install Visual Studio C++ Build Tools.' }
     $installationPath = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -77,10 +86,19 @@ function Sync-PinnedSource {
     }
     git -C $engineWorktree fetch origin $engineSource.commit
     if ($LASTEXITCODE -ne 0) { throw "Could not fetch yue2.cpp commit $($engineSource.commit)." }
-    git -C $engineWorktree checkout --detach $engineSource.commit
+    # --force drops what an earlier run's patches left, so the patches below always apply to the pristine commit.
+    git -C $engineWorktree checkout --force --detach $engineSource.commit
     if ($LASTEXITCODE -ne 0) { throw "Could not check out yue2.cpp commit $($engineSource.commit)." }
     git -C $engineWorktree submodule update --init --recursive
     if ($LASTEXITCODE -ne 0) { throw 'Could not initialise yue2.cpp submodules.' }
+    # This fork's own changes to the engine (see fork-upstream.md), applied in name order. A patch that no longer
+    # applies stops the build: after moving the pin in engines/yue2-cpp-source.json, rebase the patches first.
+    # --ignore-whitespace: a Windows checkout may have CRLF line ends the patch does not.
+    foreach ($patch in $script:enginePatches) {
+        git -C $engineWorktree apply --ignore-whitespace --whitespace=nowarn $patch.FullName
+        if ($LASTEXITCODE -ne 0) { throw "The fork patch $($patch.Name) does not apply to yue2.cpp $($engineSource.commit); rebase it (see fork-upstream.md)." }
+        Write-Host "applied fork patch $($patch.Name)"
+    }
 }
 
 function Invoke-CMakeBuild([string]$backend) {
@@ -222,6 +240,7 @@ $stamp = [pscustomobject]@{
     cuda_architecture = $CudaArchitecture
     cuda_builds = if ($shipsTwoCudaBuilds) { @('cuda13', 'cuda12') } else { @() }
     runtime = 'yue-server.exe'
+    patches = @($script:enginePatches | ForEach-Object { $_.Name })
 }
 [System.IO.File]::WriteAllText((Join-Path $resolvedOutputDirectory 'runtime.json'), ($stamp | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
 $stamp | ConvertTo-Json -Compress

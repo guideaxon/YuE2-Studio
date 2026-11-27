@@ -1,0 +1,101 @@
+diff --git a/tools/yue-server.cpp b/tools/yue-server.cpp
+index 519ae81..3a1b568 100644
+--- a/tools/yue-server.cpp
++++ b/tools/yue-server.cpp
+@@ -18,6 +18,7 @@
+ #include "yyjson.h"
+ 
+ #include <atomic>
++#include <cctype>
+ #include <chrono>
+ #include <condition_variable>
+ #include <csignal>
+@@ -873,6 +874,68 @@ static void print_usage(const char * prog) {
+             prog);
+ }
+ 
++// FORK PATCH (see fork-upstream.md in the studio repo): refuse requests a web page can make.
++// A browser tab can POST to 127.0.0.1 and can be pointed at it by DNS rebinding; both carry a tell the
++// studio's own clients and local agents never do: an Origin header, or a Host that is not this computer.
++// The authority of an "Origin" value ("http://a.b:80/x") or of a Host header ("a.b:80"), lower case.
++static std::string authority_of(std::string value) {
++    const size_t scheme = value.find("://");
++    if (scheme != std::string::npos) {
++        value.erase(0, scheme + 3);
++    }
++    const size_t end = value.find_first_of("/?#");
++    if (end != std::string::npos) {
++        value.resize(end);
++    }
++    const size_t at = value.rfind('@');
++    if (at != std::string::npos) {
++        value.erase(0, at + 1);
++    }
++    for (char & c : value) {
++        c = (char) std::tolower((unsigned char) c);
++    }
++    return value;
++}
++
++// The host part of an authority, without its port.
++static std::string host_of(const std::string & authority) {
++    if (!authority.empty() && authority[0] == '[') {
++        const size_t close = authority.find(']');
++        return close == std::string::npos ? authority : authority.substr(0, close + 1);
++    }
++    return authority.substr(0, authority.find(':'));
++}
++
++static bool is_loopback_name(const std::string & host) {
++    return host == "127.0.0.1" || host == "localhost" || host == "[::1]";
++}
++
++// Whether a request may be served. `loopback_bind`: the server listens on this computer only, so its Host must be
++// this computer (DNS rebinding sends the attacker's name). An Origin, when there is one, must be this computer too,
++// or, for a server the user opened to the network on purpose, the server's own address (its own page).
++static bool request_allowed(const httplib::Request & req, bool loopback_bind) {
++    const std::string host_header = authority_of(req.get_header_value("Host"));
++    if (loopback_bind && !host_header.empty() && !is_loopback_name(host_of(host_header))) {
++        return false;
++    }
++    if (req.has_header("Origin")) {
++        const std::string origin = req.get_header_value("Origin");
++        if (origin == "null") {
++            return false;
++        }
++        const std::string origin_authority = authority_of(origin);
++        if (is_loopback_name(host_of(origin_authority))) {
++            return true;
++        }
++        return !loopback_bind && !host_header.empty() && origin_authority == host_header;
++    }
++    return true;
++}
++
++static bool bind_is_loopback(const std::string & host) {
++    return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]";
++}
++
+ int main(int argc, char ** argv) {
+     if (argc < 2) {
+         print_usage(argv[0]);
+@@ -992,6 +1055,19 @@ int main(int argc, char ** argv) {
+ #endif
+     });
+ 
++    // FORK PATCH (see fork-upstream.md): no web page may drive the engine; every route is covered.
++    {
++        const bool loopback_bind = bind_is_loopback(host);
++        svr.set_pre_routing_handler([loopback_bind](const httplib::Request & req, httplib::Response & res) {
++            if (request_allowed(req, loopback_bind)) {
++                return httplib::Server::HandlerResponse::Unhandled;
++            }
++            res.status = 403;
++            res.set_content(json_string("error", "forbidden: web pages and foreign hosts may not use the engine"), "application/json");
++            return httplib::Server::HandlerResponse::Handled;
++        });
++    }
++
+     signal(SIGINT, on_signal);
+     signal(SIGTERM, on_signal);
+ 

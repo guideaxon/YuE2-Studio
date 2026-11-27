@@ -1,10 +1,10 @@
 # Getting Started: security notes for this fork
 
-Notes from a review of this checkout (2026-11-25). The review itself was read-only: source, config and lockfiles read as text, nothing run. Afterwards the app was built and launched once (see "Build" and "First launch check"). This is a source review, not a proof of safety.
+Notes from a review of this checkout (2026-11-25). The review itself was read-only: source, config and lockfiles read as text, nothing run. Afterwards the app and the engine were built from source and launched (see "What we had to do to build the exe", "Build", "First launch check" and "Engine build from source"). This is a source review, not a proof of safety.
 
 ## Verdict
 
-No sign of malicious code, and the design is careful about security. Not proven safe: the engines, model weights, installer binary and some dependencies were not reviewed.
+No sign of malicious code, and the design is careful about security. Not proven safe: the model weights, the release installer binary and most transitive dependencies were not reviewed. The engine source (`yue2.cpp` and its `ggml` fork) was reviewed before it was built; see "Security review of the engine source".
 
 ## Confirmed in source
 
@@ -22,11 +22,14 @@ No sign of malicious code, and the design is careful about security. Not proven 
 1. **`esm.sh` import map in `app/index.html`.** React is mapped to `https://esm.sh/react@^19.2.4` (a floating range). React is also a normal bundled dependency, so the Vite build most likely ignores the import map. Not confirmed without a build. If it were active, third-party code would load at runtime into a webview with no CSP. Check the built `dist/index.html`.
 2. **Unreviewed external crates.** `studio-hub-client`, `dub-studio` and the engine crates are git dependencies pinned by commit. Telemetry and the Hub feed live in `studio-hub-client`, so what it sends is unverified. It also scans other installed Studio apps' folders to reuse model files (hash-checked before use).
 3. **`csp: null` with `withGlobalTauri: true`**, and the `opener` permission allows any http/https URL. A hardening gap, not a backdoor. Worse if risk 1 turns out to be live.
-4. **Not covered:** C++/CUDA engines, model weights, the 525 MB installer, the full `mcp.rs`, and lockfile dependency audits.
+4. **Not covered (as of the first review):** C++/CUDA engines, model weights, the 525 MB installer, the full `mcp.rs`, and lockfile dependency audits. Since then: the engine source was reviewed and the npm lockfiles audited (see below); the weights, installer, full `mcp.rs` and `cargo audit` remain open.
 
 ## Changes made in this fork
 
-- **Telemetry off by default.** `app/components/SetupGate.tsx:967`: the first-run "Send anonymous usage statistics" checkbox state changed from `useState(true)` to `useState(false)`. This takes effect only in a build of this fork, not in a prebuilt release installer. Not committed yet.
+- **Telemetry off by default.** `app/components/SetupGate.tsx:967`: the first-run "Send anonymous usage statistics" checkbox state changed from `useState(true)` to `useState(false)`. This takes effect only in a build of this fork, not in a prebuilt release installer. Committed as `1ce20ac1`.
+- **Engine refuses web-page and foreign-host requests.** A patch to `yue-server` (see "Engine Origin/Host fix" below). Not committed yet.
+- **Build script:** `YUE_VCVARS64` override and engine-patch application in `scripts/build-yue-runtime.ps1`. Not committed yet.
+- Every fork change, with its date and what to do about it on an upstream sync, is listed in [fork-upstream.md](../fork-upstream.md).
 
 ## Settings to keep
 
@@ -73,6 +76,29 @@ Read-only: lockfiles, manifests and GitHub source fetched as text. No `npm insta
 - `dub-studio` source beyond its file list.
 - Whether the release binaries match this source.
 
+## What we had to do to build the exe (summary, in order)
+
+Three separate things make the working app: the **frontend**, the **desktop shell** (`YuE2-Studio.exe`, Rust) and the **engine** (`yue-server.exe`, C++/CUDA). The shell build does not include the engine. Details of each step are in the sections below.
+
+**Already on this machine** (nothing was installed for any of this): Node 26 and npm 11; the Rust stable MSVC toolchain and `cargo-tauri`, both in `%USERPROFILE%\.cargo\bin` (not on the bash PATH, so use PowerShell or add it); VS 2026 Build Tools (MSVC 14.52) for the shell; VS 2022 Build Tools (MSVC 14.44) for the engine; CUDA Toolkit 13.2; CMake (`C:\Program Files\CMake\bin`), Ninja (`D:\msys64\mingw64\bin`) and git.
+
+1. **Frontend.** `cd app`, `npm ci --ignore-scripts`, `npm run build`. Install scripts are skipped on purpose; nothing here needs them.
+2. **Desktop shell.** `cd desktop/src-tauri`, `cargo tauri build --no-bundle`. About 9 minutes. It runs step 1 again as its `beforeBuildCommand`. Output: `target/release/YuE2-Studio.exe`, unsigned, no installer.
+3. **Engine.** `scripts/build-yue-runtime.ps1` with `YUE_VCVARS64` set (command under "Engine build from source"). It clones `timoncool/yue2.cpp` at the pinned commit, applies the fork patches in `engines/patches/yue2-cpp/`, builds with CMake and Ninja, and copies the result to `target/release/resources/yue2-cpp`. The first build took about 7 minutes; a rebuild after a patch change takes a few.
+4. **Models.** In the app's first-run screen, the user presses "Download selected profile". Quality (Q8_0), 5.1 GB, from Hugging Face, hash-checked.
+5. **Start the engine.** The app did not notice the newly built engine on its own. `engine_restart` (MCP) started it. See "Things to know about the running app".
+6. **Check.** `models_status` shows `engine_ready: true`; `GET http://127.0.0.1:18087/health` answers 200.
+
+**What went wrong, and the fix:**
+
+- **`cargo build --release` is not enough.** It leaves out Tauri's `custom-protocol` feature, so the app would try to load the dev server. Use `cargo tauri build`.
+- **The engine is not in the shell build and is not downloaded.** The UI reports "the local engine runtime was not found: yue-server.exe was not found below ...\resources\yue2-cpp" until step 3 is done.
+- **`nvcc` crashes on MSVC 14.52.** CUDA 13.2's `cudafe++` dies with ACCESS_VIOLATION on the newest MSVC, even for a one-line kernel. `-allow-unsupported-compiler` does not help. The VS 2022 Build Tools already on D: (MSVC 14.44) work, and the `YUE_VCVARS64` override points the script at them.
+- **One-off `EPERM` on `app/dist/assets`.** A shell had its working directory inside that folder. A retry worked once the shell had moved.
+- **The engine's exe is locked while it runs.** Before rebuilding the engine, `engine_pause` (MCP), build, then `engine_resume`.
+- **Do not delete `D:\Temp\yue2b`.** It holds the engine source clone, its build cache and the build output. The fork patches are applied there, and rebuilds are incremental because of it. Deleting it means a fresh clone and a full CUDA compile. (Kept at the user's request.)
+- **The engine build is for this GPU only.** `-CudaArchitecture native` compiles for the RTX 5070 Ti; the binary will not run on other cards.
+
 ## Build (2026-11-25)
 
 Built from this fork, unsigned, with no installer:
@@ -85,7 +111,8 @@ cd desktop/src-tauri && cargo tauri build --no-bundle
 - Output: `desktop/src-tauri/target/release/YuE2-Studio.exe` (about 112 MB), release build in about 9 minutes.
 - Use `cargo tauri build`, not plain `cargo build --release`: the Tauri CLI adds the `custom-protocol` feature that embeds the frontend. Without it the app tries to load the dev server.
 - `build-release.ps1` is not usable here: it needs the author's updater signing key and CUDA.
-- Engines and models are not part of this build. The app downloads them on first run, hash-checked.
+- Models are not part of this build. The app downloads them on first run, hash-checked.
+- **The engine is not part of this build either, and it is not downloaded.** `yue-server.exe` (C++/CUDA, from `timoncool/yue2.cpp` at the commit pinned in `engines/yue2-cpp-source.json`) is built separately by `scripts/build-yue-runtime.ps1` and is staged into `resources/yue2-cpp` beside the exe. Without it the UI says "the local engine runtime was not found: yue-server.exe was not found below ...\resources\yue2-cpp".
 - The built exe has the fork's telemetry default (off). See "First launch check" below.
 - **`esm.sh` import map resolved.** It is still present in `app/dist/index.html`, but no bundled file has a bare `react` import or an import from a URL, so nothing loads from `esm.sh` at runtime. Risk 1 above is inert in this build.
 
@@ -101,10 +128,72 @@ Launched `YuE2-Studio.exe` once with `STUDIO_TELEMETRY=0` set for that process o
 - **Not verified:** that clicking Continue with the box unticked saves `telemetry: false` to the hub state. The check ran with the env var set, so the checkbox default was tested but not the save path.
 - **Still true:** the hourly news fetch runs regardless of the telemetry setting. To silence it, block `studio-hub.timoncool.workers.dev` and `hub.neuro-cartel.com` in a firewall.
 
+## Engine build from source (2026-11-26)
+
+The engine (`yue-server.exe`) is not downloaded and not part of the shell build. It is built separately from the commit pinned in `engines/yue2-cpp-source.json`, on this machine, from source only. No prebuilt binary from outside was run.
+
+**Command** (PowerShell, from the repo root):
+
+```
+$env:PATH = "C:\Program Files\CMake\bin;D:\msys64\mingw64\bin;$env:PATH"
+$env:YUE_ENGINE_BUILD_ROOT = 'D:\Temp\yue2b'   # short path: the ggml tree is deep
+$env:YUE_VCVARS64 = 'D:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
+.\scripts\build-yue-runtime.ps1 -OutputDirectory desktop\src-tauri\target\release\resources\yue2-cpp -RuntimeBackend cuda -CudaArchitecture native
+```
+
+**Result.** `yue-server.exe` (3 MB) plus `ggml-cuda.dll` and the runtime DLLs, in `desktop/src-tauri/target/release/resources/yue2-cpp`. Pinned commit `892b9b0`, backend `cuda`, architecture `native` (built for this RTX 5070 Ti only; it will not run on other GPUs). Restarted with the MCP `engine_restart` tool: `engine_ready: true`, listening on `127.0.0.1:18087` only, CUDA self-test passed.
+
+**Why the first attempt failed.** CUDA 13.2's `nvcc` front end (`cudafe++`) crashes with ACCESS_VIOLATION on MSVC 14.52 (the newest, from VS 2026 Build Tools), even for a one-line kernel. `-allow-unsupported-compiler` does not help. The VS 2022 Build Tools already on D: have MSVC 14.44, which works, so nothing needed installing.
+
+**Repo changes** (both in `scripts/build-yue-runtime.ps1`, not committed yet):
+
+- `Get-VcVars64` honours an optional `YUE_VCVARS64` environment variable naming the `vcvars64.bat` to use. Does nothing unless set.
+- `Sync-PinnedSource` now does `checkout --force` of the pinned commit and then applies every `engines/patches/yue2-cpp/*.patch` (`git apply --ignore-whitespace`). If a patch does not apply the build stops. The patch names are recorded in `runtime.json` (`patches`).
+
+The command above is unchanged; the patch step runs by itself. The engine that is running now was built with patch 0001.
+
+### Security review of the engine source
+
+Reviewed as read-only archives, nothing built or run until the review was done: `timoncool/yue2.cpp` at `892b9b0311512a1c45e42d6403881d17a991b87c` and its `ggml` submodule (`timoncool/ggml`) at `c0969b76cfd4d7db304182abda21bce31a976d5a`. The checkout that was compiled was verified identical to the reviewed code (git `autocrlf` only changes line endings).
+
+- **First-party code (303 files):** no process execution, no dynamic library loading, no outbound network calls. File writes are limited to audio and data outputs. The only URL is a doc comment.
+- **`ggml` fork:** 6 commits ahead of upstream, 10 compute-kernel files (CPU, CUDA, Metal). Changes are numeric: OS-register checks before CPU feature use, a fused snake-activation op, a CUDA flash-attention mask fix, an F32 cuBLAS math-mode fix. No I/O, network or process code.
+- **`ggml` tree:** network code only in the RPC backend (`GGML_RPC` defaults OFF, not enabled by the build). `execlp` of `gdb`/`lldb` is a POSIX crash-backtrace helper. The one `file(DOWNLOAD)` fetches LLVM OpenMP behind `GGML_OPENMP_FETCH` with a pinned SHA-256; this build does not use it. The Vulkan shader generator is not built.
+- **Build scripts:** `tools/version.cmake` runs `git`; `tools/xxd.cmake` turns a file into a C array. Nothing else executes at build time.
+- **Vendored libraries** (`cpp-httplib` 0.44.0, `yyjson`, `minimp3`): no suspicious additions found. Not matched byte-for-byte to an upstream release because the versions differ.
+- **Embedded web UI** (`tools/public/index.html.gz`, 165 KB): a Svelte app with no `eval`, no dynamic code loading. The studio does not use it.
+
+**Findings**
+
+1. **Low, fixed in this fork (2026-11-26):** the engine's HTTP server on `127.0.0.1:18087` had no CORS, Origin or Host checks. The studio forces loopback (`validate_loopback_host`), so only software on this computer could reach it, but a local web page could still send it requests (jobs, `/evict`), which can burn GPU time but not expose files: inputs are request bodies, not paths. See "Engine Origin/Host fix" below. Standalone, `yue-server` still defaults to `--host 0.0.0.0`; never run it by hand without `--host 127.0.0.1`.
+2. **Not audited:** memory safety of the C++ parsers (GGUF, safetensors, audio). A malicious model or audio file is the realistic attack path. Load models only from the pinned Hugging Face sources.
+
+### Engine Origin/Host fix (2026-11-26)
+
+`engines/patches/yue2-cpp/0001-engine-refuse-web-page-and-foreign-host-requests.patch` adds a pre-routing check to `tools/yue-server.cpp`, so it covers every route:
+
+- When the server listens on loopback (the studio always does): a request whose `Host` is not `127.0.0.1`, `localhost` or `[::1]` gets 403. This stops DNS rebinding, where a web page's own name is pointed at 127.0.0.1.
+- An `Origin` header, when present, must be this computer. `Origin: null` is refused. A browser always sends `Origin` on a cross-site POST, so a web page can no longer send jobs or `/evict`.
+- No `Origin` header is allowed: the studio, local agents and curl send none. Missing `Host` is allowed (HTTP/1.0 clients).
+- On a server the user bound to the network on purpose (standalone `--host 0.0.0.0`), `Host` is not restricted, and an `Origin` must be this computer or the server's own address.
+
+The studio's own probe sends `Host: localhost` with no `Origin`, so it is unaffected, and after the rebuild `models_status` still reports `engine_ready: true`. All nine checks in `fork-upstream.md` gave the expected status codes: plain client and `Host: localhost` returned 200; `Origin: http://evil.example`, `POST /evict` from an evil origin, `Origin: null`, `Host: evil.example`, the same-origin rebinding case and the lookalike `Host: 127.0.0.1.evil.example` returned 403; `Origin: http://localhost:3000` returned 200, on purpose, since another page on this computer is local software.
+
+Limits: this is a check on headers, not authentication. Any program on this computer can still use the engine, as before. Non-browser clients can send any headers, but they are already local software.
+
+If the pin in `engines/yue2-cpp-source.json` moves, the patch may stop applying; see `fork-upstream.md`.
+
+### Things to know about the running app
+
+1. **Keep loaded is off.** `engine` status reports `keep_loaded: False` with the reason `does_not_fit`: the model set needs about 12.7 GB on the card and about 11.6 GB is free (RTX 5070 Ti Laptop, 11.9 GB total). The models are loaded again for each song, so the first step of every song is slower. The KV cache is F16 at the full 24,576-token context.
+2. **Restart behaviour.** After the engine was built, the running app kept showing the old "engine not found" error until `engine_restart` (MCP) was called. The cause was not determined: it may be a cached error, or a retry timer that had not fired yet. If the app is closed and reopened, check that it finds the engine on its own.
+
 ## Open follow-ups
 
 - Test the Continue path with the env var unset: untick, continue, then check that `/v1/hub/state` shows `acknowledged: true` and `enabled: false`.
-
 - Run `cargo audit` against both `Cargo.lock` files.
-- Commit the telemetry default change and these notes on a branch.
+- Close and reopen the app and check that it finds the engine on its own (see "Things to know about the running app").
+- Consider setting `STUDIO_TELEMETRY=0` permanently (`setx STUDIO_TELEMETRY 0`): the running app was started from a shell where it was set for that process only. Not run.
+- Commit the uncommitted changes: `docs/GettingStarted.md`, `fork-upstream.md`, `scripts/build-yue-runtime.ps1`, `engines/patches/`. The telemetry default is already committed (`1ce20ac1`).
+- Before the first upstream sync: `git fetch upstream` and read `fork-upstream.md`. If `engines/yue2-cpp-source.json` changed, expect the engine patch to need a rebase.
 - Possible next topic: feeding YuE2 song output into the `lyric` bundle for a music video.
