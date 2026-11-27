@@ -50,4 +50,5 @@ Nothing here needs preserving through a sync, but a rebuild needs it:
 
 - `D:\Temp\yue2b` holds the engine source clone, its build cache and the build output. **Keep it:** the patch is applied there and rebuilds are incremental (minutes instead of a full CUDA compile).
 - `desktop/src-tauri/target/release/` holds the built shell, `resources/yue2-cpp/` (the built engine) and `data/` (the 5.1 GB model set). All are git-ignored.
-- `STUDIO_TELEMETRY=0` was set for the running app's process only. It is not a permanent system setting.
+- `STUDIO_TELEMETRY=0`: a User-level variable exists on this account (found 2026-11-26, not set by us), and the Desktop shortcut below sets it for each launch.
+- `C:\Users\rahul\Desktop\YuE2 Studio.lnk` (2026-11-26) starts the built app with `STUDIO_TELEMETRY=0`. See "Running the app without VS Code" in `docs/GettingStarted.md`. It points into `desktop/src-tauri/target/release`, so it survives a sync and a rebuild, not a `cargo clean`.

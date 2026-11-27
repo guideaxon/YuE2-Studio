@@ -33,7 +33,7 @@ No sign of malicious code, and the design is careful about security. Not proven 
 
 ## Settings to keep
 
-- **Telemetry:** leave it off. For a stronger guarantee, set `STUDIO_TELEMETRY=0` (or `DO_NOT_TRACK=1`) and restart the app. In PowerShell: `setx STUDIO_TELEMETRY 0`. This has not been run.
+- **Telemetry:** leave it off. For a stronger guarantee, set `STUDIO_TELEMETRY=0` (or `DO_NOT_TRACK=1`) and restart the app. In PowerShell: `setx STUDIO_TELEMETRY 0`. A User-level `STUDIO_TELEMETRY=0` already exists on this account (found 2026-11-26, not set by this session), and the Desktop shortcut sets it for each launch too.
 - **Network / remote access:** leave it off. It is off by default: `NetworkAccess` in `crates/music-server/src/remote.rs` defaults to `enabled: false`, and the service binds to loopback only. Never switch on the network-access setting in the app.
 - **MCP server:** it exposes many tools on `127.0.0.1:8791`, including clicks, typing and screenshots of its own window. Do not connect an agent you don't trust.
 - **API keys:** don't paste keys you can't rotate.
@@ -98,6 +98,16 @@ Three separate things make the working app: the **frontend**, the **desktop shel
 - **The engine's exe is locked while it runs.** Before rebuilding the engine, `engine_pause` (MCP), build, then `engine_resume`.
 - **Do not delete `D:\Temp\yue2b`.** It holds the engine source clone, its build cache and the build output. The fork patches are applied there, and rebuilds are incremental because of it. Deleting it means a fresh clone and a full CUDA compile. (Kept at the user's request.)
 - **The engine build is for this GPU only.** `-CudaArchitecture native` compiles for the RTX 5070 Ti; the binary will not run on other cards.
+
+## Running the app without VS Code (2026-11-26)
+
+A Desktop shortcut, `C:\Users\rahul\Desktop\YuE2 Studio.lnk`, starts the built app. It is local to this machine and not in git.
+
+- **Target:** `cmd.exe /c set "STUDIO_TELEMETRY=0" && start "" /D "<release folder>" "<release folder>\YuE2-Studio.exe"`, minimized, with the exe's icon and the release folder as the working directory (the app keeps its `data` folder beside the exe).
+- **Why through `cmd`:** a shortcut cannot set environment variables by itself. Every launch from the shortcut has the telemetry opt-out regardless of what the system has set. Checked: a child started with the same `set`-then-`start` pattern saw `STUDIO_TELEMETRY=0`; a control without the `set` did not.
+- **The app starts the engine itself.** `resources\yue2-cpp\yue-server.exe` is started by the app; nothing else needs launching. The app is single-instance: starting it again while it runs brings the running window forward.
+- **If it stops working:** the shortcut points into `desktop\src-tauri\target\release`. A rebuild replaces the exe in place, which is fine. `cargo clean` or deleting `target` removes the exe, the built engine and the 5.1 GB `data` folder, so don't.
+- **A User-level `STUDIO_TELEMETRY=0` was found on this account** on 2026-11-26. It was not set by this session; the shortcut's own `set` makes the opt-out independent of it.
 
 ## Build (2026-11-25)
 
@@ -193,7 +203,6 @@ If the pin in `engines/yue2-cpp-source.json` moves, the patch may stop applying;
 - Test the Continue path with the env var unset: untick, continue, then check that `/v1/hub/state` shows `acknowledged: true` and `enabled: false`.
 - Run `cargo audit` against both `Cargo.lock` files.
 - Close and reopen the app and check that it finds the engine on its own (see "Things to know about the running app").
-- Consider setting `STUDIO_TELEMETRY=0` permanently (`setx STUDIO_TELEMETRY 0`): the running app was started from a shell where it was set for that process only. Not run.
 - Commit the uncommitted changes: `docs/GettingStarted.md`, `fork-upstream.md`, `scripts/build-yue-runtime.ps1`, `engines/patches/`. The telemetry default is already committed (`1ce20ac1`).
 - Before the first upstream sync: `git fetch upstream` and read `fork-upstream.md`. If `engines/yue2-cpp-source.json` changed, expect the engine patch to need a rebase.
 - Possible next topic: feeding YuE2 song output into the `lyric` bundle for a music video.
