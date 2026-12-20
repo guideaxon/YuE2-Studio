@@ -8,18 +8,21 @@
 //!
 //! Three backends, all of them explicit choices:
 //!
-//!   * **Whisper** - whisper.cpp run as a sidecar. It writes LRC itself, and
-//!     the CUDA build is preferred over the CPU one when both are installed.
+//!   * **Whisper** - CrisperWhisper 2.0 Turbo in the shared audio.cpp server.
 //!   * **Parakeet** - the NVIDIA TDT model on transcribe.cpp (CUDA, Vulkan or
 //!     the processor), the same one Dub Studio and Speech Studio use.
 //!   * **OpenRouter** - a cloud model, billed to the user's own key, asked for
 //!     verbose output because plain text carries no timings.
 
-use std::fs;
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub use crate::downloads::Asset;
@@ -34,6 +37,14 @@ pub enum AsrProvider {
     Whisper,
     Parakeet,
     OpenRouter,
+}
+
+/// The CrisperWhisper server defaults to English, not language detection.
+/// Prefer an explicit request and never use the interface language for a song.
+pub fn song_language(provider: AsrProvider, lyrics: &str, requested: Option<String>) -> Option<String> {
+    if provider != AsrProvider::Whisper { return requested; }
+    requested.filter(|s| !s.trim().is_empty() && s.trim() != "auto")
+        .or_else(|| crate::ace::script_language(lyrics).map(str::to_owned))
 }
 
 /// Persisted with the rest of the studio settings.
@@ -84,11 +95,6 @@ pub const NO_TIMINGS: &str = "karaoke.no-timings";
 pub const CRISPERWHISPER: &str = "crisperwhisper";
 pub const CRISPERWHISPER_MODEL: &str = "crisperwhisper-turbo";
 const CRISPERWHISPER_DIR: &str = "models/crisperwhisper2-turbo";
-
-/// One file of CrisperWhisper's repository beside its weights.
-const fn crisper_file(id: &'static str, url: &'static str, relative_path: &'static str, bytes: u64) -> Asset {
-    Asset { id, label: "CrisperWhisper 2.0 turbo", kind: AssetKind::Model, url, relative_path, bytes, unzip_into: None, marker: "", pick: &[], vram_gb: None, note: "Part of CrisperWhisper 2.0 turbo." }
-}
 
 /// Phrases Whisper writes over music and silence instead of saying it heard
 /// no words: the verbatim hallucinations of the "Bag of Hallucinations"
@@ -156,67 +162,44 @@ fn heard_words(transcript: &acpp_server::Transcript) -> Vec<(f64, String)> {
         .collect()
 }
 
+/// CrisperWhisper 2.0 turbo as Speech Studio and Dub Studio fetch it: the Hugging Face repository at its revision,
+/// in a folder of that name, so one program's copy serves the others; audio.cpp's server runs it (`acpp`). The files
+/// are catalogue entries (`distribution/components-src/recognition.json`), as are the Parakeet models and the ONNX
+/// Runtime.
+const CRISPER: [&str; 13] = [
+    CRISPERWHISPER_MODEL,
+    "crisperwhisper-turbo-license",
+    "crisperwhisper-turbo-readme",
+    "crisperwhisper-turbo-added-tokens",
+    "crisperwhisper-turbo-config",
+    "crisperwhisper-turbo-generation-config",
+    "crisperwhisper-turbo-merges",
+    "crisperwhisper-turbo-normalizer",
+    "crisperwhisper-turbo-preprocessor-config",
+    "crisperwhisper-turbo-special-tokens-map",
+    "crisperwhisper-turbo-tokenizer",
+    "crisperwhisper-turbo-tokenizer-config",
+    "crisperwhisper-turbo-vocab",
+];
+
 /// Every file of CrisperWhisper, by its download id.
 pub fn crisper_assets() -> Vec<&'static str> {
-    ASSETS.iter().filter(|asset| asset.relative_path.starts_with(CRISPERWHISPER_DIR)).map(|asset| asset.id).collect()
+    CRISPER.to_vec()
 }
 
-pub const ASSETS: &[Asset] = &[
-    // CrisperWhisper 2.0 turbo as Speech Studio and Dub Studio fetch it: the Hugging Face repository at its revision,
-    // in a folder of that name, so one program's copy serves the others; audio.cpp's server runs it (`acpp`)
-    Asset {
-        id: CRISPERWHISPER_MODEL,
-        label: "CrisperWhisper 2.0 turbo",
-        kind: AssetKind::Model,
-        url: "https://huggingface.co/nyralabs/CrisperWhisper2.0_turbo/resolve/de0369c8a68025b7f6e86387b6eb5a3b369787c8/model.safetensors",
-        relative_path: "models/crisperwhisper2-turbo/model.safetensors",
-        bytes: 1_617_907_538,
-        unzip_into: None,
-        marker: "",
-        pick: &[],
-        vram_gb: Some(3),
-        note: "Whisper large-v3 turbo trained for verbatim word timings, in audio.cpp: what karaoke and the dataset lyrics are heard with.",
-    },
-    crisper_file("crisperwhisper-turbo-license", "https://huggingface.co/nyralabs/CrisperWhisper2.0_turbo/resolve/de0369c8a68025b7f6e86387b6eb5a3b369787c8/LICENSE.md", "models/crisperwhisper2-turbo/LICENSE.md", 17_784),
-    crisper_file("crisperwhisper-turbo-readme", "https://huggingface.co/nyralabs/CrisperWhisper2.0_turbo/resolve/de0369c8a68025b7f6e86387b6eb5a3b369787c8/README.md", "models/crisperwhisper2-turbo/README.md", 10_974),
-    crisper_file("crisperwhisper-turbo-added-tokens", "https://huggingface.co/nyralabs/CrisperWhisper2.0_turbo/resolve/de0369c8a68025b7f6e86387b6eb5a3b369787c8/added_tokens.json", "models/crisperwhisper2-turbo/added_tokens.json", 35_319),
-    crisper_file("crisperwhisper-turbo-config", "https://huggingface.co/nyralabs/CrisperWhisper2.0_turbo/resolve/de0369c8a68025b7f6e86387b6eb5a3b369787c8/config.json", "models/crisperwhisper2-turbo/config.json", 1_211),
-    crisper_file("crisperwhisper-turbo-generation-config", "https://huggingface.co/nyralabs/CrisperWhisper2.0_turbo/resolve/de0369c8a68025b7f6e86387b6eb5a3b369787c8/generation_config.json", "models/crisperwhisper2-turbo/generation_config.json", 3_880),
-    crisper_file("crisperwhisper-turbo-merges", "https://huggingface.co/nyralabs/CrisperWhisper2.0_turbo/resolve/de0369c8a68025b7f6e86387b6eb5a3b369787c8/merges.txt", "models/crisperwhisper2-turbo/merges.txt", 493_869),
-    crisper_file("crisperwhisper-turbo-normalizer", "https://huggingface.co/nyralabs/CrisperWhisper2.0_turbo/resolve/de0369c8a68025b7f6e86387b6eb5a3b369787c8/normalizer.json", "models/crisperwhisper2-turbo/normalizer.json", 52_666),
-    crisper_file("crisperwhisper-turbo-preprocessor-config", "https://huggingface.co/nyralabs/CrisperWhisper2.0_turbo/resolve/de0369c8a68025b7f6e86387b6eb5a3b369787c8/preprocessor_config.json", "models/crisperwhisper2-turbo/preprocessor_config.json", 357),
-    crisper_file("crisperwhisper-turbo-special-tokens-map", "https://huggingface.co/nyralabs/CrisperWhisper2.0_turbo/resolve/de0369c8a68025b7f6e86387b6eb5a3b369787c8/special_tokens_map.json", "models/crisperwhisper2-turbo/special_tokens_map.json", 2_186),
-    crisper_file("crisperwhisper-turbo-tokenizer", "https://huggingface.co/nyralabs/CrisperWhisper2.0_turbo/resolve/de0369c8a68025b7f6e86387b6eb5a3b369787c8/tokenizer.json", "models/crisperwhisper2-turbo/tokenizer.json", 3_937_105),
-    crisper_file("crisperwhisper-turbo-tokenizer-config", "https://huggingface.co/nyralabs/CrisperWhisper2.0_turbo/resolve/de0369c8a68025b7f6e86387b6eb5a3b369787c8/tokenizer_config.json", "models/crisperwhisper2-turbo/tokenizer_config.json", 288_287),
-    crisper_file("crisperwhisper-turbo-vocab", "https://huggingface.co/nyralabs/CrisperWhisper2.0_turbo/resolve/de0369c8a68025b7f6e86387b6eb5a3b369787c8/vocab.json", "models/crisperwhisper2-turbo/vocab.json", 835_528),
-    // Parakeet on transcribe.cpp, the files Dub Studio and Speech Studio fetch under the same names, so one
-    // program's copy serves the others; addresses and sizes are the shared binding's.
-    Asset {
-        id: PARAKEET_V3,
-        label: "Parakeet TDT 0.6B v3 (Q8_0)",
-        kind: AssetKind::Model,
-        url: dub_tcpp::MODELS[0].download.url,
-        relative_path: "models/asr-gguf-parakeet-v3/parakeet-tdt-0.6b-v3-Q8_0.gguf",
-        bytes: dub_tcpp::MODELS[0].download.size,
-        unzip_into: None,
-        marker: "",
-        pick: &[],
-        vram_gb: Some(1),
-        note: "NVIDIA's recogniser, the one Dub Studio uses: 25 European languages, the time of each word.",
-    },
-    Asset {
-        id: PARAKEET_ULTRA,
-        label: "Parakeet Ultra 0.6B (Q8_0)",
-        kind: AssetKind::Model,
-        url: dub_tcpp::MODELS[1].download.url,
-        relative_path: "models/asr-gguf-parakeet-ultra/parakeet-ultra-Q8_0.gguf",
-        bytes: dub_tcpp::MODELS[1].download.size,
-        unzip_into: None,
-        marker: "",
-        pick: &[],
-        vram_gb: Some(1),
-        note: "Moondream's post-trained Parakeet v3: fewer wrong words in Russian and in noise.",
-    },
+/// Everything karaoke and the dataset lyrics download.
+pub fn assets() -> Vec<&'static Asset> {
+    CRISPER
+        .iter()
+        .chain(&[PARAKEET_V3, PARAKEET_ULTRA, "onnxruntime"])
+        .map(|id| crate::components::required(id))
+        .chain(TRANSCRIBE)
+        .collect()
+}
+
+/// transcribe.cpp, the builds the shared binding loads and checks by the size of its library: they move with the
+/// binding, not on their own.
+const TRANSCRIBE: &[Asset] = &[
     #[cfg(any(windows, target_os = "linux"))]
     Asset {
         id: "transcribe-engine",
@@ -287,48 +270,6 @@ pub const ASSETS: &[Asset] = &[
         vram_gb: None,
         note: "Runs Parakeet on the Mac: Metal on Apple silicon, the processor on Intel.",
     },
-    #[cfg(windows)]
-    Asset {
-        id: "onnxruntime",
-        label: "ONNX Runtime 1.32.0",
-        kind: AssetKind::Runtime,
-        url: "https://github.com/timoncool/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip",
-        relative_path: "runtime/onnxruntime.zip",
-        bytes: 96_945_131,
-        unzip_into: Some("onnx"),
-        marker: "onnxruntime.dll",
-        pick: &[],
-        vram_gb: None,
-        note: "The tempo model runs on this, on the processor; it is loaded at run time, not linked in.",
-    },
-    #[cfg(target_os = "macos")]
-    Asset {
-        id: "onnxruntime",
-        label: "ONNX Runtime 1.32.0",
-        kind: AssetKind::Runtime,
-        url: "https://github.com/timoncool/onnxruntime/releases/download/v1.32.0/onnxruntime-osx-arm64-ventura-1.32.0.tgz",
-        relative_path: "runtime/onnxruntime.tgz",
-        bytes: 12_312_541,
-        unzip_into: Some("onnx"),
-        marker: "libonnxruntime",
-        pick: &[],
-        vram_gb: None,
-        note: "The tempo model runs on this, on the processor; it is loaded at run time, not linked in.",
-    },
-    #[cfg(target_os = "linux")]
-    Asset {
-        id: "onnxruntime",
-        label: "ONNX Runtime 1.32.0",
-        kind: AssetKind::Runtime,
-        url: "https://github.com/timoncool/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz",
-        relative_path: "runtime/onnxruntime.tgz",
-        bytes: 13_425_244,
-        unzip_into: Some("onnx"),
-        marker: "libonnxruntime.so",
-        pick: &[],
-        vram_gb: None,
-        note: "The tempo model runs on this, on the processor; it is loaded at run time, not linked in.",
-    },
 ];
 
 /// The file name of this platform's ONNX Runtime.
@@ -366,11 +307,15 @@ fn parakeet_transcribe(asr: &std::sync::Mutex<dub_tcpp::TcppAsr>, model: &dub_tc
     let samples = crate::audio_pcm::decode_mono_16k(audio).with_context(|| format!("decode {} for recognition", audio.display()))?;
     let language = language.filter(|language| dub_tcpp::knows(model, language)).unwrap_or("");
     let heard = asr.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).words(&samples, language).map_err(|error| anyhow!("Parakeet transcription failed: {error}"))?;
+    parakeet_heard(heard.into_iter().map(|word| (word.start, word.word)))
+}
+
+fn parakeet_heard(heard: impl IntoIterator<Item = (f64, String)>) -> Result<Vec<(f64, String)>> {
     let words: Vec<(f64, String)> = heard
         .into_iter()
-        .filter_map(|word| {
-            let text = word.word.trim().to_string();
-            (!text.is_empty()).then_some((word.start, text))
+        .filter_map(|(start, word)| {
+            let text = word.trim();
+            (!text.is_empty()).then(|| (start, text.to_owned()))
         })
         .collect();
     if words.is_empty() {
@@ -439,28 +384,106 @@ pub fn parakeet_model_asset(variant: Option<&str>) -> &'static str {
 /// CUDA 13 or CUDA 12 (on Linux only when the loader finds that CUDA's cuBLAS) - Vulkan on any other card, the
 /// processor without one. A Mac has one build, in the processor's place: Metal and the processor on Apple silicon,
 /// the processor on Intel.
-pub fn parakeet_build(runtime: OnnxFlavour) -> Option<dub_tcpp::Build> {
-    if cfg!(target_os = "macos") {
-        return Some(dub_tcpp::Build::Cpu);
-    }
-    if !cfg!(any(windows, target_os = "linux")) {
-        return None;
-    }
-    let hardware = crate::hardware::hardware();
-    Some(parakeet_build_for(runtime, hardware.gpu_name.is_some(), hardware.card_cuda, |name| !cfg!(target_os = "linux") || system_library(name)))
+pub fn parakeet_build(runtime: OnnxFlavour) -> Result<dub_tcpp::Build> {
+    Ok(parakeet_target(runtime)?.build)
 }
 
-/// [`parakeet_build`] of a machine: a card or none, the CUDA build its card and driver run, and whether the loader
-/// finds a library.
-fn parakeet_build_for(runtime: OnnxFlavour, card: bool, cuda: Option<crate::hardware::CudaBuild>, finds: impl Fn(&str) -> bool) -> dub_tcpp::Build {
-    if matches!(runtime, OnnxFlavour::Cpu) || !card {
-        return dub_tcpp::Build::Cpu;
+struct ParakeetTarget {
+    build: dub_tcpp::Build,
+    worker_device: Option<ParakeetWorkerDevice>,
+}
+
+enum ParakeetWorkerDevice {
+    Cuda(String),
+    Vulkan(usize),
+}
+
+impl ParakeetTarget {
+    fn worker_command(&self, exe: &Path) -> Option<Command> {
+        use music_engine::yue_server::{ChildGpu, apply_child_gpu};
+
+        let device = self.worker_device.as_ref()?;
+        let mut command = Command::new(exe);
+        command.arg("--lyrics-worker");
+        match device {
+            ParakeetWorkerDevice::Cuda(uuid) => apply_child_gpu(&mut command, ChildGpu::Cuda(uuid)),
+            ParakeetWorkerDevice::Vulkan(physical_index) => {
+                command.env("GGML_VK_VISIBLE_DEVICES", physical_index.to_string());
+            }
+        }
+        Some(command)
     }
-    match cuda {
+}
+
+pub fn run_worker(args: impl Iterator<Item = OsString>) -> anyhow::Result<()> {
+    let args: Vec<_> = args.collect();
+    let [engine, weights, work, language] = args.as_slice() else {
+        anyhow::bail!("karaoke.parakeet-worker: expected engine, weights, working directory and language");
+    };
+    let language = language.to_str().context("invalid Parakeet language")?;
+    let work = Path::new(work);
+    let input = work.join("samples.wav");
+    let partial_reply = work.join("reply.part");
+    let reply = work.join("reply.json");
+    let mut asr = dub_tcpp::TcppAsr::load(Path::new(engine), Path::new(weights))
+        .map_err(|error| anyhow!("load Parakeet: {error}"))?;
+    for request in io::stdin().lock().bytes() {
+        ensure!(request? == b'\n', "invalid Parakeet worker request");
+        let samples = hound::WavReader::open(&input)?.into_samples::<f32>()
+            .collect::<Result<Vec<_>, _>>()?;
+        let words = asr.words(&samples, language).map(|words| {
+            words.into_iter().map(|word| (word.start, word.word)).collect::<Vec<_>>()
+        });
+        let mut output = BufWriter::new(File::create(&partial_reply)?);
+        serde_json::to_writer(&mut output, &words)?;
+        output.flush()?;
+        drop(output);
+        fs::rename(&partial_reply, &reply)?;
+    }
+    Ok(())
+}
+
+fn parakeet_target(runtime: OnnxFlavour) -> Result<ParakeetTarget> {
+    if cfg!(target_os = "macos") {
+        return Ok(ParakeetTarget { build: dub_tcpp::Build::Cpu, worker_device: None });
+    }
+    if !cfg!(any(windows, target_os = "linux")) {
+        bail!("transcribe.cpp has no build for this system: choose Whisper");
+    }
+    if runtime == OnnxFlavour::Cpu {
+        return Ok(ParakeetTarget { build: dub_tcpp::Build::Cpu, worker_device: None });
+    }
+    let cache = crate::ENGINE_GPU_CACHE.read().expect("GPU cache lock poisoned");
+    let cache = cache.as_ref().context("GPU plan has not been initialized")?;
+    parakeet_target_for(cache, |name| !cfg!(target_os = "linux") || system_library(name))
+}
+
+fn parakeet_target_for(
+    cache: &crate::EngineGpuCache,
+    finds: impl Fn(&str) -> bool,
+) -> Result<ParakeetTarget> {
+    let plan = cache.tools.as_ref().map_err(|error| anyhow!("{error}"))?;
+    let build = match plan.cuda_build() {
         Some(crate::hardware::CudaBuild::Cuda13) if finds("libcublas.so.13") => dub_tcpp::Build::Cuda,
         Some(crate::hardware::CudaBuild::Cuda12) if finds("libcublas.so.12") => dub_tcpp::Build::Cuda12,
-        _ => dub_tcpp::Build::Vulkan,
-    }
+        _ if plan.resolved_vulkan_gpu.is_some() => dub_tcpp::Build::Vulkan,
+        _ => dub_tcpp::Build::Cpu,
+    };
+    let worker_device = match build {
+        dub_tcpp::Build::Cuda | dub_tcpp::Build::Cuda12 => {
+            let card = plan.require_cuda()?;
+            let default = cache.cuda_inventory.as_ref().map_err(|error| anyhow!("{error}"))?
+                .first().context("CUDA plan has no visible default card")?;
+            (!card.uuid.eq_ignore_ascii_case(&default.uuid)).then(|| ParakeetWorkerDevice::Cuda(card.uuid.clone()))
+        }
+        dub_tcpp::Build::Vulkan => {
+            let physical_index = cache.tool_vulkan_physical_index
+                .context("Vulkan plan has no physical device index for the selected card")?;
+            Some(ParakeetWorkerDevice::Vulkan(physical_index))
+        }
+        _ => None,
+    };
+    Ok(ParakeetTarget { build, worker_device })
 }
 
 /// Whether Linux's loader finds `name` without help: the CUDA build of transcribe.cpp looks for cuBLAS beside itself,
@@ -487,12 +510,13 @@ fn loader_finds(name: &str, library_path: Option<&std::ffi::OsStr>, cache: &Path
 }
 
 /// The files Parakeet runs from on this machine: its engine build and the model the dropdown names.
-pub fn parakeet_assets(runtime: OnnxFlavour, variant: Option<&str>) -> Vec<&'static str> {
-    parakeet_build(runtime).map(|build| vec![build.dir(), parakeet_model_asset(variant)]).unwrap_or_default()
+pub fn parakeet_assets(runtime: OnnxFlavour, variant: Option<&str>) -> Result<[&'static str; 2]> {
+    let build = parakeet_build(runtime)?;
+    Ok([build.dir(), parakeet_model_asset(variant)])
 }
 
 pub fn asset(id: &str) -> Option<&'static Asset> {
-    ASSETS.iter().find(|asset| asset.id == id)
+    assets().into_iter().find(|asset| asset.id == id)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -590,9 +614,10 @@ impl LyricsSync {
     /// when a part of CrisperWhisper is not downloaded.
     fn with_crisper<T>(&self, runtime: OnnxFlavour, work: impl FnOnce(&acpp_server::Server) -> Result<T>) -> Result<T> {
         let build = crate::acpp::build_for_runtime(runtime)?;
-        if !self.crisper_ready(runtime) {
+        if !self.crisper_model_ready() {
             bail!("CrisperWhisper is not completely downloaded into {}: download it in Settings - Models", self.downloader.root().join(CRISPERWHISPER_DIR).display());
         }
+        ensure!(self.acpp()?.installed(build), "CrisperWhisper: audio.cpp {build:?} runtime or its libraries are missing. Check Models and engines.");
         self.acpp()?.with_server(build, self.crisper_entry(), &|| false, work)
     }
 
@@ -646,16 +671,17 @@ impl LyricsSync {
     }
 
     pub fn installed_models(&self) -> Vec<&'static Asset> {
-        ASSETS
-            .iter()
+        assets()
+            .into_iter()
             .filter(|asset| asset.kind == AssetKind::Model && self.downloader.is_installed(asset))
             .collect()
     }
 
     /// Parakeet runs here: this machine's engine build and the model the dropdown names are on disk.
     pub fn parakeet_ready(&self, runtime: OnnxFlavour, model: Option<&str>) -> bool {
-        let wanted = parakeet_assets(runtime, model);
-        !wanted.is_empty() && wanted.iter().all(|id| asset(id).is_some_and(|asset| self.downloader.is_installed(asset)))
+        parakeet_assets(runtime, model).is_ok_and(|wanted| {
+            wanted.iter().all(|id| asset(id).is_some_and(|asset| self.downloader.is_installed(asset)))
+        })
     }
 
     /// Any Parakeet whole on disk, whichever build and variant.
@@ -672,8 +698,7 @@ impl LyricsSync {
 
     /// The loaded Parakeet of this machine's build and the dropdown's model: one load serves every track of a run;
     /// the run unloads it after, so the card is the music engine's again.
-    fn load_parakeet(&self, runtime: OnnxFlavour, variant: Option<&str>) -> Result<(std::sync::Arc<std::sync::Mutex<dub_tcpp::TcppAsr>>, &'static dub_tcpp::Model)> {
-        let build = parakeet_build(runtime).ok_or_else(|| anyhow!("transcribe.cpp has no build for this system: choose Whisper"))?;
+    fn load_parakeet(&self, build: dub_tcpp::Build, variant: Option<&str>) -> Result<(std::sync::Arc<std::sync::Mutex<dub_tcpp::TcppAsr>>, &'static dub_tcpp::Model)> {
         let root = self.downloader.root().join("models");
         let model = parakeet_model(variant);
         let engine = self.downloader.runtime_dir(build.dir());
@@ -688,7 +713,7 @@ impl LyricsSync {
 
     /// The install record of a transcribe.cpp build's archive.
     fn engine_record(&self, build: dub_tcpp::Build) -> Option<PathBuf> {
-        ASSETS.iter().find(|asset| asset.unzip_into == Some(build.dir())).map(|asset| self.downloader.record_of(asset))
+        TRANSCRIBE.iter().find(|asset| asset.unzip_into == Some(build.dir())).map(|asset| self.downloader.record_of(asset))
     }
 
     /// A transcribe.cpp build this process has loaded whose files on disk are now another release's: the process keeps
@@ -753,20 +778,137 @@ impl LyricsSync {
             whisper_model: config.whisper_model.clone(),
             openrouter_model: config.openrouter_model.clone(),
             installed_models: self.installed_models().iter().map(|asset| asset.id.to_string()).collect(),
-            assets: self.downloader.status_of(ASSETS),
+            assets: self.downloader.status_of(&assets().into_iter().copied().collect::<Vec<Asset>>()),
             active_download: self.downloader.active_for("karaoke").await,
             restart_to_apply: self.restart_to_apply(),
         }
     }
 
-    /// Runs Parakeet in this process and returns the words it hears, each with the second it starts: transcribe.cpp
-    /// on this machine's build, as Dub Studio and Speech Studio run it.
+    /// Returns the words Parakeet hears, each with the second it starts.
     pub fn parakeet_words(&self, runtime: OnnxFlavour, variant: Option<&str>, audio: &Path, language: Option<&str>) -> Result<Vec<(f64, String)>> {
-        let (asr, model) = self.load_parakeet(runtime, variant)?;
-        let words = parakeet_transcribe(&asr, model, audio, language);
+        let mut words = None;
+        self.parakeet_many(runtime, variant, &[audio], language, &mut |_, result| words = Some(result), &AtomicBool::new(false))?;
+        words.context("karaoke.parakeet-worker: no result for the requested track")?
+    }
+
+    fn parakeet_many(
+        &self,
+        runtime: OnnxFlavour,
+        variant: Option<&str>,
+        audio: &[impl AsRef<Path>],
+        language: Option<&str>,
+        heard: &mut dyn FnMut(usize, Result<Vec<(f64, String)>>),
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let target = parakeet_target(runtime)?;
+        if target.worker_device.is_some() {
+            return self.parakeet_in_worker(&target, parakeet_model(variant), audio, language, heard, cancel)
+                .map_err(|error| anyhow!("karaoke.parakeet-worker: {error:#}"));
+        }
+        let (asr, model) = self.load_parakeet(target.build, variant)?;
+        for (index, path) in audio.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            heard(index, parakeet_transcribe(&asr, model, path.as_ref(), language));
+        }
         drop(asr);
         dub_tcpp::unload();
-        words
+        Ok(())
+    }
+
+    fn parakeet_in_worker(
+        &self,
+        target: &ParakeetTarget,
+        model: &dub_tcpp::Model,
+        audio: &[impl AsRef<Path>],
+        language: Option<&str>,
+        heard: &mut dyn FnMut(usize, Result<Vec<(f64, String)>>),
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        static WORKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _worker = WORKER.lock().expect("Parakeet worker lock poisoned");
+        if audio.is_empty() || cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        let exe = std::env::current_exe()?;
+        let mut command = target.worker_command(&exe).context("the worker has no selected device")?;
+        let engine = self.downloader.runtime_dir(target.build.dir());
+        self.link_tcpp_cuda(&engine, target.build)?;
+        let weights = dub_tcpp::model_path(&self.downloader.root().join("models"), model);
+        let language = language.filter(|language| dub_tcpp::knows(model, language)).unwrap_or("");
+        let work = tempfile::tempdir()?;
+        // Native logs share stdout and stderr, so neither can carry the reply.
+        let input = work.path().join("samples.wav");
+        let reply = work.path().join("reply.json");
+        let log = work.path().join("worker.log");
+        let log_file = File::create(&log)?;
+        command.args([engine.as_os_str(), weights.as_os_str(), work.path().as_os_str(), language.as_ref()])
+            .stdin(Stdio::piped()).stdout(log_file.try_clone()?).stderr(log_file);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        let mut child = music_core::process::spawn_dying_with_parent(command)
+            .with_context(|| format!("start Parakeet worker at {}", exe.display()))?;
+        music_core::process::adopt(&child);
+        let mut requests = child.stdin.take().expect("the worker's stdin is piped");
+
+        let run = (|| -> Result<()> {
+            for (index, path) in audio.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let path = path.as_ref();
+                let samples = match crate::audio_pcm::decode_mono_16k(path).with_context(|| format!("decode {} for recognition", path.display())) {
+                    Ok(samples) => samples,
+                    Err(error) => {
+                        heard(index, Err(error));
+                        continue;
+                    }
+                };
+                let mut wav = hound::WavWriter::create(&input, hound::WavSpec {
+                    channels: 1, sample_rate: 16_000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float,
+                })?;
+                for sample in samples {
+                    wav.write_sample(sample)?;
+                }
+                wav.finalize()?;
+                requests.write_all(b"\n").context("send a request to the Parakeet worker")?;
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    if let Some(status) = child.try_wait()? {
+                        bail!("Parakeet worker exited before replying: {status}");
+                    }
+                    if reply.try_exists()? {
+                        let result: std::result::Result<Vec<(f64, String)>, String> =
+                            serde_json::from_reader(BufReader::new(File::open(&reply)?))?;
+                        fs::remove_file(&reply)?;
+                        heard(index, result.map_err(|error| anyhow!("Parakeet transcription failed: {error}")).and_then(parakeet_heard));
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+            Ok(())
+        })();
+
+        drop(requests);
+        let cancelled = cancel.load(Ordering::Relaxed);
+        let stopping = (cancelled || run.is_err()) && child.try_wait()?.is_none();
+        if stopping {
+            child.kill().context("stop the Parakeet worker")?;
+        }
+        let status = child.wait()?;
+        if !status.success() && !cancelled && !stopping {
+            let log = fs::read(&log).context("read the Parakeet worker log")?;
+            bail!("Parakeet worker exited with {status}: {}", String::from_utf8_lossy(&log).trim());
+        }
+        run
     }
 
     /// The words of several tracks from one load of the recogniser: Parakeet
@@ -788,22 +930,16 @@ impl LyricsSync {
         };
         match config.provider {
             AsrProvider::Parakeet => {
-                let (asr, model) = match self.load_parakeet(config.runtime, config.whisper_model.as_deref()) {
-                    Ok(loaded) => loaded,
-                    Err(error) => {
-                        failed(heard, error);
-                        return Recognised::OnDevice;
+                let mut pending = 0;
+                let result = self.parakeet_many(config.runtime, config.whisper_model.as_deref(), audio, language, &mut |index, result| {
+                    pending = index + 1;
+                    heard(index, result);
+                }, cancel);
+                if let Err(error) = result {
+                    for index in pending..audio.len() {
+                        heard(index, Err(anyhow!("{error:#}")));
                     }
-                };
-                for (index, path) in audio.iter().enumerate() {
-                    if cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    heard(index, parakeet_transcribe(&asr, model, path, language));
                 }
-                // the card is the music engine's between recognitions
-                drop(asr);
-                dub_tcpp::unload();
                 Recognised::OnDevice
             }
             AsrProvider::Whisper => {
@@ -895,9 +1031,18 @@ fn starts_with_any(word: &str, marks: &[char]) -> bool {
     word.trim_start().starts_with(marks)
 }
 
-/// A character of a script written without spaces between words.
+/// Speech Studio's dub_asr::join_text rules, also applied across LRC timing tags.
 fn unspaced(c: char) -> bool {
-    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{3000}'..='\u{303F}' | '\u{FF00}'..='\u{FFEF}')
+    matches!(c as u32, 0x3040..=0x30ff | 0x31f0..=0x31ff | 0x3000..=0x303f
+        | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0xff00..=0xffef
+        | 0x20000..=0x2fa1f | 0x0e00..=0x0eff | 0x1780..=0x17ff | 0x1000..=0x109f)
+}
+
+fn needs_space(left: &str, right: &str) -> bool {
+    let (Some(a), Some(b)) = (left.trim_end().chars().next_back(), right.trim_start().chars().next()) else { return false };
+    if ",.!?;:)]}%、。，！？；：）」』…".contains(b) { return false; }
+    !(unspaced(a) && (unspaced(b) || b.is_ascii_digit())
+        || unspaced(b) && (a.is_ascii_digit() || a.is_ascii_punctuation()))
 }
 
 /// The words of a line as text, starting at its first word.
@@ -905,8 +1050,7 @@ fn joined_line(words: &[(f64, &str)]) -> (f64, String) {
     let mut text = String::new();
     for (_, word) in words {
         let word = word.trim();
-        let glued = text.chars().last().is_some_and(unspaced) && word.chars().next().is_some_and(unspaced);
-        if !text.is_empty() && !glued {
+        if needs_space(&text, word) {
             text.push(' ');
         }
         text.push_str(word);
@@ -925,9 +1069,9 @@ fn merge_flashing_lines(lines: Vec<(f64, String)>) -> Vec<(f64, String)> {
             Some((previous_start, previous_text))
                 if start - *previous_start < MIN_DISPLAY_SECONDS
                     && !ends_sentence(previous_text)
-                    && previous_text.chars().count() + 1 + text.chars().count() <= LINE_CHARS =>
+                    && previous_text.chars().count() + usize::from(needs_space(previous_text, &text)) + text.chars().count() <= LINE_CHARS =>
             {
-                if !(previous_text.chars().last().is_some_and(unspaced) && text.chars().next().is_some_and(unspaced)) {
+                if needs_space(previous_text, &text) {
                     previous_text.push(' ');
                 }
                 previous_text.push_str(&text);
@@ -985,10 +1129,12 @@ pub fn enhanced_lrc(lines: &[TimedLine]) -> String {
             continue;
         }
         out.push_str(&format!("[{}]", stamp(line.start)));
+        let mut previous = "";
         for (at, word) in &line.words {
-            out.push_str(&format!("<{}>{} ", stamp(*at), word));
+            if needs_space(previous, word) { out.push(' '); }
+            out.push_str(&format!("<{}>{}", stamp(*at), word.trim()));
+            previous = word;
         }
-        out.pop();
         out.push('\n');
     }
     out
@@ -999,6 +1145,60 @@ fn stamp(seconds: f64) -> String {
     let minutes = (total as u64) / 60;
     let rest = total - (minutes * 60) as f64;
     format!("{minutes:02}:{rest:05.2}")
+}
+
+fn han(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x2fa1f | 0x30000..=0x323af)
+}
+
+// Mandarin lyrics have no word separators. Keep punctuation on the preceding
+// syllable and Latin runs intact, independently of the ASR's token boundaries.
+fn lyric_units(text: &str) -> Vec<&str> {
+    let mut units = Vec::new();
+    for token in text.split_whitespace() {
+        let mut from = 0;
+        let mut after_han = false;
+        for (i, c) in token.char_indices() {
+            if i > 0 && (han(c) || (after_han && c.is_alphanumeric())) {
+                units.push(&token[from..i]);
+                from = i;
+            }
+            if c.is_alphanumeric() { after_han = han(c); }
+        }
+        units.push(&token[from..]);
+    }
+    units
+}
+
+fn alignment_units(words: &[(f64, String)]) -> Vec<(f64, String)> {
+    let mut result = Vec::with_capacity(words.len());
+    for (i, (at, word)) in words.iter().enumerate() {
+        if !word.chars().any(han) {
+            result.push((*at, normalise(word)));
+            continue;
+        }
+        let units = lyric_units(word);
+        // Only the start of a multi-character ASR token is measured.
+        let step = if let Some(next) = words.get(i + 1) {
+            (next.0 - at).max(0.) / units.len() as f64
+        } else if units.len() > 1 {
+            // The final ASR token has no end marker. Use a local median
+            // rather than stretching a syllable across the preceding pause.
+            let mut recent: Vec<_> = words.windows(2).rev().filter_map(|pair| {
+                let span = pair[1].0 - pair[0].0;
+                (span.is_finite() && span > 0.0)
+                    .then(|| span / lyric_units(&pair[0].1).len().max(1) as f64)
+            }).take(8).collect();
+            recent.sort_unstable_by(f64::total_cmp);
+            recent.get(recent.len() / 2).copied().unwrap_or(0.2).clamp(0.06, 0.5)
+        } else {
+            0.0
+        };
+        for (j, unit) in units.iter().enumerate() {
+            result.push((if j == 0 { *at } else { at + step * j as f64 }, normalise(unit)));
+        }
+    }
+    result
 }
 
 /// Puts the track's own lyrics on the recogniser's clock, word by word.
@@ -1012,7 +1212,7 @@ pub fn align_lyrics_words(words: &[(f64, String)], lyrics: &str) -> Vec<TimedLin
     if anchored.is_empty() {
         return Vec::new();
     }
-    let heard: Vec<(f64, String)> = words.iter().map(|(at, word)| (*at, normalise(word))).collect();
+    let heard = alignment_units(words);
     let mut timed: Vec<TimedLine> = Vec::with_capacity(anchored.len());
 
     for (index, (start, text)) in anchored.iter().enumerate() {
@@ -1020,7 +1220,7 @@ pub fn align_lyrics_words(words: &[(f64, String)], lyrics: &str) -> Vec<TimedLin
             // The last line runs to the last thing anyone heard.
             heard.last().map(|(at, _)| *at + 2.0).unwrap_or(start + 4.0)
         });
-        let written: Vec<&str> = text.split_whitespace().collect();
+        let written = lyric_units(text);
         if written.is_empty() {
             continue;
         }
@@ -1039,7 +1239,7 @@ pub fn align_lyrics_words(words: &[(f64, String)], lyrics: &str) -> Vec<TimedLin
                 // byte index lands inside a letter and panics.
                 heard_word == &expected || (expected.chars().count() > 3 && heard_word.starts_with(&stem(&expected)))
             }) {
-                placed[position] = Some(inside[cursor + found].0);
+                placed[position] = Some(inside[cursor + found].0.max(*start));
                 cursor += found + 1;
             }
         }
@@ -1058,7 +1258,9 @@ pub fn align_lyrics_words(words: &[(f64, String)], lyrics: &str) -> Vec<TimedLin
                 position += 1;
             }
             let next_time = placed.get(position).copied().flatten().unwrap_or(end);
-            let span = (next_time - previous_time).max(0.05);
+            // Two tokens may share one frame. Never push a missing word past
+            // the next anchor, even when the available interval is under 50 ms.
+            let span = (next_time - previous_time).max(0.0);
             let weight: usize = written[gap_start..position].iter().map(|word| word.chars().count().max(1)).sum();
             let mut used = 0usize;
             for offset in gap_start..position {
@@ -1100,6 +1302,10 @@ pub fn align_lyrics(words: &[(f64, String)], lyrics: &str) -> Vec<(f64, String)>
         return Vec::new();
     }
     let (heard_lines, edges) = heard_lines(words, lyrics);
+    // A foreign-language transcript is not a clock for the song.
+    if heard_lines.iter().all(|(_, at)| at.is_none()) {
+        return Vec::new();
+    }
     let lines: Vec<&str> = heard_lines.iter().map(|(line, _)| line.as_str()).collect();
     let mut placed: Vec<Option<f64>> = heard_lines.iter().map(|(_, at)| *at).collect();
     interpolate(&lines, &mut placed, &edges);
@@ -1141,13 +1347,13 @@ fn heard_lines(words: &[(f64, String)], lyrics: &str) -> (Vec<(String, Option<f6
         return (lines.iter().map(|line| ((*line).to_string(), None)).collect(), edges);
     }
 
-    let heard: Vec<(f64, String)> = words.iter().map(|(at, word)| (*at, normalise(word))).collect();
+    let heard = alignment_units(words);
     let count = heard.len();
     // How well each line matches when it starts at each recognised word; below
     // the threshold a start is not a candidate at all.
     let spans: Vec<usize> = lines
         .iter()
-        .map(|line| line.split_whitespace().filter(|word| !normalise(word).is_empty()).count())
+        .map(|line| lyric_units(line).into_iter().filter(|word| !normalise(word).is_empty()).count())
         .collect();
     let scores: Vec<Vec<f64>> = lines
         .iter()
@@ -1249,6 +1455,20 @@ fn heard_lines(words: &[(f64, String)], lyrics: &str) -> (Vec<(String, Option<f6
         let high = (start + spans[index].max(2)).min(ceiling.saturating_sub(1)).min(count.saturating_sub(1));
         let settled = (low..=high).fold(start, |kept, candidate| if scores[index][candidate] > scores[index][kept] { candidate } else { kept });
         starts[index] = Some(settled);
+    }
+
+    // Settling the last anchor can free an exact line at the end. Use it
+    // before interpolating: otherwise its words can time an entire unsung outro.
+    if let Some(last) = starts.iter().rposition(Option::is_some) {
+        let mut next = starts[last].unwrap() + spans[last];
+        for index in last + 1..lines.len() {
+            let end = next + spans[index];
+            if spans[index] == 0 || end > count { break; }
+            let expected = lyric_units(lines[index]).into_iter().map(normalise).filter(|s| !s.is_empty());
+            if !expected.eq(heard[next..end].iter().map(|(_, word)| word.clone())) { break; }
+            starts[index] = Some(next);
+            next = end;
+        }
     }
 
     // the words heard before the first placed line and after the last one: an
@@ -1365,7 +1585,7 @@ mod tests {
     /// A model is fetched from a pinned commit: a repository's latest files can be other builds under the same name.
     #[test]
     fn every_model_is_pinned_to_a_commit() {
-        for asset in ASSETS.iter().filter(|asset| asset.url.contains("huggingface.co/")) {
+        for asset in assets().into_iter().filter(|asset| asset.url.contains("huggingface.co/")) {
             assert!(asset.url.contains("/resolve/") && !asset.url.contains("/resolve/main/"), "{} is not pinned", asset.url);
         }
     }
@@ -1500,9 +1720,74 @@ mod tests {
     }
 
     #[test]
+    fn crisper_uses_the_sung_script_and_honours_an_explicit_override() {
+        let lyrics = "[Verse]\n雨停以后我走过长街";
+        assert_eq!(song_language(AsrProvider::Whisper, lyrics, None).as_deref(), Some("zh"));
+        assert_eq!(song_language(AsrProvider::Whisper, lyrics, Some("ja".into())).as_deref(), Some("ja"));
+        assert_eq!(song_language(AsrProvider::Whisper, "Жизнь на реке", None).as_deref(), Some("ru"));
+        assert!(song_language(AsrProvider::Whisper, "El sol sale", None).is_none());
+        assert!(align_lyrics_words(&timed(&[(1., "I"), (5., "sing")]), lyrics).is_empty());
+    }
+
+    #[test]
+    fn mandarin_keeps_character_anchors_across_token_boundaries() {
+        let words = timed(&[(1., "月光"), (2., "落"), (3., "下"), (5., "我"), (6., "在"), (7., "等"), (8., "你")]);
+        let lyrics = "月光落下，\n我在等你。";
+        let lines = align_lyrics_words(&words, lyrics);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].words, timed(&[(1., "月"), (1.5, "光"), (2., "落"), (3., "下，")]));
+        assert_eq!(lines[1].start, 5.);
+        assert!(!enhanced_lrc(&lines).contains(' '));
+        assert_eq!(lyric_units("唱ABC再见"), ["唱", "ABC", "再", "见"]);
+    }
+
+    #[test]
+    fn final_mandarin_token_has_distinct_highlights_without_moving_its_start() {
+        let lines = align_lyrics_words(&timed(&[(5.0, "再见")]), "再见");
+        assert_eq!(lines[0].words, timed(&[(5.0, "再"), (5.2, "见")]));
+        assert_eq!(enhanced_lrc(&lines), "[00:05.00]<00:05.00>再<00:05.20>见\n");
+
+        let single = align_lyrics_words(&timed(&[(5.0, "见")]), "见");
+        assert_eq!(single[0].words, timed(&[(5.0, "见")]));
+        assert_eq!(enhanced_lrc(&single), "[00:05.00]<00:05.00>见\n");
+    }
+
+    #[test]
+    fn final_han_spacing_uses_local_cadence_and_keeps_latin_anchors() {
+        let heard = timed(&[(1.0, "Blue"), (1.4, "sky"), (4.6, "说"), (5.0, "再见")]);
+        let lines = align_lyrics_words(&heard, "Blue sky 说再见");
+        assert_eq!(&lines[0].words[..4], &timed(&[(1.0, "Blue"), (1.4, "sky"), (4.6, "说"), (5.0, "再")]));
+        assert_eq!(enhanced_lrc(&lines), "[00:01.00]<00:01.00>Blue <00:01.40>sky <00:04.60>说<00:05.00>再<00:05.40>见\n");
+
+        let followed = timed(&[(5.0, "再见"), (5.1, "again")]);
+        let units = alignment_units(&followed);
+        assert_eq!(units[0].0, 5.0);
+        assert!(units[1].0 > 5.0 && units[1].0 < 5.1);
+        assert_eq!(units[2], (5.1, "again".into()));
+    }
+
+    #[test]
     fn chinese_words_join_without_spaces() {
         let words = timed(&[(0.0, "我"), (0.3, "爱"), (0.6, "你。"), (5.0, "再见")]);
         assert_eq!(group_words(&words), vec![(0.0, "我爱你。".to_string()), (5.0, "再见".to_string())]);
+    }
+
+    #[test]
+    fn missing_first_word_does_not_push_the_highlight_past_its_neighbour() {
+        let words = timed(&[(1.0, "blue"), (1.4, "sky"), (1.6, "tonight")]);
+        let lines = align_lyrics_words(&words, "The blue sky tonight");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].words.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+    }
+
+    #[test]
+    fn speech_spacing_keeps_word_times_in_karaoke() {
+        let words = timed(&[(0.0, "第"), (0.2, "2"), (0.4, "夜"), (0.6, "。")]);
+        assert_eq!(group_words(&words)[0].1, "第2夜。");
+        assert_eq!(enhanced_lrc(&[TimedLine { start: 0.0, words }]),
+            "[00:00.00]<00:00.00>第<00:00.20>2<00:00.40>夜<00:00.60>。\n");
+        assert_eq!(joined_line(&[(0., "Привет"), (1., ","), (2., "мир")]).1, "Привет, мир");
+        assert_eq!(joined_line(&[(0., "รัก"), (1., "เธอ")]).1, "รักเธอ");
     }
 
     #[test]
@@ -1639,6 +1924,17 @@ Third");
     /// Lines past the song stay without a time when nothing was heard after the last sung line, and when what was
     /// heard there is fewer words than the lines.
     #[test]
+    fn last_sung_chorus_line_does_not_time_an_unsung_outro() {
+        let lyrics = "Я слышу, как ты дышишь, а не дождь.\nНе глуши мотор, я ещё не всё сказала.\nПусть горят огни пустого вокзала.\nМы с тобой молчали сорок остановок.\nНе глуши мотор, давай начнём по новой.\nНе глуши мотор.";
+        let words: Vec<_> = lyrics.lines().take(3).flat_map(str::split_whitespace)
+            .enumerate().map(|(i, word)| (i as f64, word.to_owned())).collect();
+        let starts = heard_line_starts(&words, lyrics);
+        assert_eq!(starts[2].1, Some(16.));
+        assert!(starts[3..].iter().all(|line| line.1.is_none()));
+        assert_eq!(align_lyrics(&words, lyrics).len(), 3);
+    }
+
+    #[test]
     fn lines_past_the_song_get_no_time_from_a_few_stray_words() {
         let sung = "neon fades along the lane";
         let lyrics = std::iter::once(sung.to_string()).chain((0..68).map(|line| format!("extra line number {line} of the text"))).collect::<Vec<_>>().join("\n");
@@ -1675,7 +1971,7 @@ Third");
         let root = tempfile::tempdir().unwrap();
         let sync = LyricsSync::new(root.path());
         let build = dub_tcpp::Build::Cpu;
-        let asset = ASSETS.iter().find(|asset| asset.unzip_into == Some(build.dir())).expect("the processor build");
+        let asset = TRANSCRIBE.iter().find(|asset| asset.unzip_into == Some(build.dir())).expect("the processor build");
         let dir = sync.downloader.runtime_dir(build.dir());
         std::fs::create_dir_all(&dir).unwrap();
         let mut files = vec![dir.join(dub_tcpp::LIBRARY), dir.join("ggml-cpu-alderlake.dll")];
@@ -1700,10 +1996,11 @@ Third");
 
     #[test]
     fn every_runtime_is_pinned_and_every_asset_is_distinct() {
-        for entry in ASSETS {
+        let all = assets();
+        for entry in &all {
             assert!(entry.bytes > 0, "{} has no size", entry.id);
             assert!(entry.url.starts_with("https://"), "{} is not fetched over https", entry.id);
-            assert_eq!(ASSETS.iter().filter(|other| other.id == entry.id).count(), 1);
+            assert_eq!(all.iter().filter(|other| other.id == entry.id).count(), 1);
             if entry.kind == AssetKind::Runtime {
                 // Every runtime is pinned to an exact release, so a working setup keeps working; NVIDIA's libraries
                 // by their own version in the archive name.
@@ -1754,20 +2051,98 @@ Third");
     }
 
 
-    /// Parakeet takes the CUDA build of the card and driver - 13 or 12 - Vulkan on a card without one, or on Linux
-    /// without that CUDA's cuBLAS, and the processor without a card or when it is chosen.
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
-    fn parakeet_takes_the_cuda_build_of_the_card() {
-        use crate::hardware::CudaBuild;
+    fn parakeet_uses_the_tool_gpu_plan_when_music_runs_on_the_processor() {
+        use crate::gpu_plan_fixtures::{UUID, args, env};
+        use crate::hardware::{GpuChoice, NvidiaCard};
+        use music_engine::yue_server::ComputeBackend::Cpu;
+        use std::ffi::OsStr;
+
+        let card = NvidiaCard { index: 1, uuid: UUID.into(), name: "NVIDIA".into(), memory_gb: 8.0 };
+        let first = NvidiaCard { index: 0, uuid: "GPU-00000000-0000-0000-0000-000000000001".into(), ..card.clone() };
+        let vulkan = crate::VulkanGpu {
+            index: 1, identity: UUID.into(), vendor: 0x10de, name: "NVIDIA".into(),
+            memory_bytes: 8 << 30, free_memory_bytes: None,
+        };
+        let exe = Path::new("music-server");
         let all = |_: &str| true;
-        assert_eq!(parakeet_build_for(OnnxFlavour::Auto, true, Some(CudaBuild::Cuda13), all), dub_tcpp::Build::Cuda);
-        assert_eq!(parakeet_build_for(OnnxFlavour::Auto, true, Some(CudaBuild::Cuda12), all), dub_tcpp::Build::Cuda12);
-        assert_eq!(parakeet_build_for(OnnxFlavour::Auto, true, None, all), dub_tcpp::Build::Vulkan, "an AMD or Intel card");
-        assert_eq!(parakeet_build_for(OnnxFlavour::Auto, false, None, all), dub_tcpp::Build::Cpu, "no card");
-        assert_eq!(parakeet_build_for(OnnxFlavour::Cpu, true, Some(CudaBuild::Cuda12), all), dub_tcpp::Build::Cpu);
-        let no_cublas12 = |name: &str| name != "libcublas.so.12";
-        assert_eq!(parakeet_build_for(OnnxFlavour::Auto, true, Some(CudaBuild::Cuda12), no_cublas12), dub_tcpp::Build::Vulkan, "Linux without cuBLAS 12");
-        assert_eq!(parakeet_build_for(OnnxFlavour::Auto, true, Some(CudaBuild::Cuda13), no_cublas12), dub_tcpp::Build::Cuda);
+        for (compute, expected) in [("6.1", dub_tcpp::Build::Cuda12), ("8.9", dub_tcpp::Build::Cuda)] {
+            let plan = |cards, selection, uuid: &str| crate::EngineGpuCache::resolve(
+                Cpu, selection, Ok(cards), Ok(vec![vulkan.clone()]),
+                |identity, _| {
+                    assert_eq!(identity, Some(uuid));
+                    Ok(format!("{uuid}, {compute}, 590.29, 8192, 6144"))
+                },
+            );
+            let selected = Some(GpuChoice::Uuid(UUID.into()));
+            let cache = plan(vec![first.clone(), card.clone()], selected.clone(), UUID);
+            assert!(cache.resolved.as_ref().unwrap().resolved_cuda_gpu.is_none());
+            let target = parakeet_target_for(&cache, all).unwrap();
+            assert_eq!(target.build, expected);
+            let command = target.worker_command(exe).unwrap();
+            assert_eq!(args(&command), ["--lyrics-worker"]);
+            assert_eq!(env(&command, "CUDA_VISIBLE_DEVICES"), Some(OsStr::new(UUID)));
+            assert_eq!(env(&command, "CUDA_DEVICE_ORDER"), Some(OsStr::new("PCI_BUS_ID")));
+
+            let without_cublas = parakeet_target_for(&cache, |_| false).unwrap();
+            assert_eq!(without_cublas.build, dub_tcpp::Build::Vulkan);
+            let command = without_cublas.worker_command(exe).unwrap();
+            assert_eq!(env(&command, "GGML_VK_VISIBLE_DEVICES"), Some(OsStr::new("1")));
+            let only_card = plan(vec![card.clone()], selected, UUID);
+            let automatic = plan(vec![first.clone(), card.clone()], None, &first.uuid);
+            for cache in [only_card, automatic] {
+                let target = parakeet_target_for(&cache, all).unwrap();
+                assert_eq!(target.build, expected);
+                assert!(target.worker_command(exe).is_none());
+            }
+        }
+        let cpu = parakeet_target(OnnxFlavour::Cpu).unwrap();
+        assert_eq!(cpu.build, dub_tcpp::Build::Cpu);
+        assert!(cpu.worker_command(exe).is_none());
+        let mut no_gpu = crate::EngineGpuCache::resolve(Cpu, None, Ok(vec![]), Ok(vec![]), |_, _| panic!("no CUDA card"));
+        let target = parakeet_target_for(&no_gpu, all).unwrap();
+        assert_eq!(target.build, dub_tcpp::Build::Cpu);
+        assert!(target.worker_command(exe).is_none());
+        no_gpu.tools = Err("GPU plan unavailable".into());
+        assert!(parakeet_target_for(&no_gpu, all).is_err());
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn parakeet_passes_the_physical_index_of_the_selected_vulkan_card() {
+        use crate::gpu_plan_fixtures::{args, env};
+        use crate::hardware::GpuChoice;
+        use music_engine::yue_server::ComputeBackend::Vulkan;
+        use std::ffi::OsStr;
+
+        let first = crate::VulkanGpu {
+            index: 0, identity: "vulkan:1002:Radeon".into(), vendor: 0x1002, name: "Radeon".into(),
+            memory_bytes: 8 << 30, free_memory_bytes: None,
+        };
+        let second = crate::VulkanGpu {
+            index: 1, identity: "vulkan:8086:Intel".into(), vendor: 0x8086, name: "Intel".into(),
+            memory_bytes: 4 << 30, free_memory_bytes: None,
+        };
+        for (physical_indices, selected, expected_mask) in [
+            ([(0, 2), (1, 0)], Some(second.identity.clone()), "0"),
+            ([(0, 1), (1, 2)], None, "1"),
+        ] {
+            let inventory = crate::VulkanInventory {
+                cards: vec![first.clone(), second.clone()],
+                physical_indices: physical_indices.into_iter().collect(),
+                ..Default::default()
+            };
+            let cache = crate::EngineGpuCache::resolve(
+                Vulkan, selected.map(GpuChoice::Uuid), Ok(vec![]), Ok(inventory),
+                |_, _| panic!("Vulkan must not probe CUDA"),
+            );
+            let target = parakeet_target_for(&cache, |_| false).unwrap();
+            assert_eq!(target.build, dub_tcpp::Build::Vulkan);
+            let command = target.worker_command(Path::new("music-server")).unwrap();
+            assert_eq!(args(&command), ["--lyrics-worker"]);
+            assert_eq!(env(&command, "GGML_VK_VISIBLE_DEVICES"), Some(OsStr::new(expected_mask)));
+        }
     }
 
     #[test]
@@ -1784,6 +2159,7 @@ Third");
 #[cfg(test)]
 mod live_recognition {
     use super::*;
+
 
     /// The whole recognition path against a real installation, when one is pointed at: decode, run CrisperWhisper in
     /// audio.cpp's server, get words with times.
@@ -1841,7 +2217,7 @@ mod live_recognition {
         }
         #[cfg(target_os = "macos")]
         {
-            assert_eq!(parakeet_build(OnnxFlavour::Auto), Some(dub_tcpp::Build::Cpu));
+            assert_eq!(parakeet_build(OnnxFlavour::Auto).unwrap(), dub_tcpp::Build::Cpu);
             let asset = asset("transcribe-engine-cpu").unwrap();
             // the Mac fetches the single dylib straight into the build's folder under runtime/, where the loader opens it
             assert_eq!(
@@ -1891,7 +2267,7 @@ mod live_recognition {
         let sync = LyricsSync::new(std::path::Path::new(&root));
         assert!(sync.parakeet_ready(runtime, None), "Parakeet is not installed");
         let started = std::time::Instant::now();
-        let (asr, model) = sync.load_parakeet(runtime, None).expect("load Parakeet");
+        let (asr, model) = sync.load_parakeet(parakeet_build(runtime).unwrap(), None).expect("load Parakeet");
         let loaded = started.elapsed();
         let words = parakeet_transcribe(&asr, model, std::path::Path::new(&track), None).expect("recognition");
         eprintln!("on {:?}: loaded in {:.1} s, heard in {:.1} s", parakeet_build(runtime), loaded.as_secs_f64(), (started.elapsed() - loaded).as_secs_f64());
@@ -1906,6 +2282,89 @@ mod live_recognition {
 mod parakeet_live {
     use super::*;
     use std::time::Instant;
+
+    // Token-only RNN-T output: the boundary may be a separate piece (Multilingual)
+    // or precede the first letters (v4). Time the letters, not the separator.
+    fn read_asr_rows(path: &Path) -> Vec<(f64, String)> {
+        let data = fs::read_to_string(path).unwrap();
+        let tokens = data.starts_with("words: 0 tokens:");
+        let mut words: Vec<(f64, String)> = Vec::new();
+        let mut boundary = true;
+        for row in data.lines().skip(1) {
+            if row.starts_with("invalid:") {
+                if row != "invalid: 0" { eprintln!("{} {row}", path.display()); }
+                break;
+            }
+            let mut fields = row.splitn(3, '\t');
+            let at = fields.next().unwrap().parse::<u64>().unwrap() as f64 / 1000.;
+            let _end = fields.next().unwrap();
+            let piece = fields.next().unwrap();
+            if !tokens {
+                if !piece.trim().is_empty() { words.push((at, piece.to_string())); }
+                continue;
+            }
+            for c in piece.chars() {
+                if c == '▁' || c.is_whitespace() { boundary = true; continue; }
+                if boundary { words.push((at, String::new())); boundary = false; }
+                words.last_mut().unwrap().1.push(c);
+            }
+        }
+        words
+    }
+
+    #[test]
+    #[ignore = "YUE_ASR_AUDIT: matching numbered lyrics, WAV and native ASR timestamp rows"]
+    fn compare_song_alignment() {
+        let dir = env_path("YUE_ASR_AUDIT");
+        let whisper = std::env::var_os("YUE_ASR_CRISPER_ROOT").map(|root| {
+            let gpu = tokio::runtime::Runtime::new().unwrap()
+                .block_on(crate::build_engine_gpu_cache(&crate::EngineOptions::default())).unwrap();
+            *crate::ENGINE_GPU_CACHE.write().unwrap() = Some(gpu);
+            let root = Path::new(&root);
+            let sync = LyricsSync::new(root);
+            sync.set_acpp(std::sync::Arc::new(crate::acpp::Acpp::new(root)));
+            sync
+        });
+        for index in 1..=3 {
+            let lyrics = fs::read_to_string(dir.join(format!("{index}.txt"))).unwrap();
+            let language = std::env::var("YUE_ASR_LANGUAGE").ok();
+            let sung = words_of(lyrics.lines().filter(|line| !line.trim_start().starts_with('[')).flat_map(lyric_units));
+            let mut rows = Vec::new();
+            for file in fs::read_dir(&dir).unwrap() {
+                let path = file.unwrap().path();
+                if path.is_dir() && path.file_name().unwrap().to_string_lossy().starts_with(&format!("gpu-{index}-")) {
+                    let reply: Result<Vec<(f64, String)>, String> = serde_json::from_slice(&fs::read(path.join("reply.json")).unwrap()).unwrap();
+                    rows.push((path.file_name().unwrap().to_string_lossy().into_owned(), parakeet_heard(reply.unwrap()).unwrap()));
+                }
+                if path.extension().is_some_and(|ext| ext == "tsv") && path.file_stem().unwrap().to_string_lossy().starts_with(&format!("{index}-")) {
+                    rows.push((path.file_stem().unwrap().to_string_lossy().into_owned(), read_asr_rows(&path)));
+                }
+            }
+            assert!(whisper.is_some() || !rows.is_empty());
+            if let Some(sync) = &whisper {
+                let timer = Instant::now();
+                let hint = song_language(AsrProvider::Whisper, &lyrics, language.clone());
+                let words = sync.crisper_words(OnnxFlavour::Cuda, &dir.join(format!("{index}.wav")), hint.as_deref()).unwrap();
+                fs::write(dir.join(format!("{index}-crisper.json")), serde_json::to_vec(&words).unwrap()).unwrap();
+                eprintln!("whisper {index} {:.2}s", timer.elapsed().as_secs_f64());
+                rows.push((format!("{index}-crisperwhisper"), words));
+            }
+            for (name, words) in rows {
+                let heard = words_of(words.iter().flat_map(|(_, word)| lyric_units(word)));
+                let distinct = words.windows(2).filter(|pair| pair[1].0 > pair[0].0).count() + 1;
+                eprintln!("timing {name}: {} ASR spans, {distinct} distinct times", words.len());
+                let starts = heard_line_starts(&words, &lyrics);
+                fs::write(dir.join(format!("{name}.starts.json")), serde_json::to_vec(&starts).unwrap()).unwrap();
+                let matched = starts.iter().filter(|(_, at)| at.is_some()).count();
+                let lines = align_lyrics_words(&words, &lyrics);
+                let times: Vec<_> = lines.iter().flat_map(|l| l.words.iter().map(|w| w.0)).collect();
+                assert!(!times.is_empty() && times.windows(2).all(|w| w[0] <= w[1]), "{name}");
+                fs::write(dir.join(format!("{name}.lrc")), enhanced_lrc(&lines)).unwrap();
+                eprintln!("alignment {name} {:.1}% {matched}/{} lines {} words heard, {} in text",
+                    in_order(&sung, &heard) * 100., starts.len(), heard.len(), sung.len());
+            }
+        }
+    }
 
     fn env_path(name: &str) -> PathBuf {
         PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set")))
@@ -1943,7 +2402,7 @@ mod parakeet_live {
         let data = env_path("YUE_DATA_ROOT");
         let sync = LyricsSync::new(&data);
         let build = dub_tcpp::Build::Cpu;
-        let asset = ASSETS.iter().find(|asset| asset.unzip_into == Some(build.dir())).expect("the processor build");
+        let asset = TRANSCRIBE.iter().find(|asset| asset.unzip_into == Some(build.dir())).expect("the processor build");
         assert!(!sync.downloader.is_installed(asset), "the earlier release is on disk");
         let model = parakeet_model(None);
         let _asr = dub_tcpp::shared(&sync.downloader.runtime_dir(build.dir()), &dub_tcpp::model_path(&env_path("YUE_MODELS_ROOT"), model)).expect("load the earlier build");

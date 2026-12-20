@@ -2,22 +2,6 @@
 use super::*;
 use anyhow::ensure;
 
-macro_rules! weight {
-    ($file:literal, $size:literal, $sha:literal) => {
-        (downloads::Asset {
-            id: $file, label: $file, kind: downloads::AssetKind::Model,
-            url: concat!("https://huggingface.co/scragnog/YuE2-GGUF/resolve/eb7de0903bf4dfbd14a2384ae0c0d14150cfa2c7/", $file),
-            relative_path: concat!("models/yue2/", $file), bytes: $size, unzip_into: None,
-            marker: $file, pick: &[], vram_gb: None, note: "YuE2 GGUF for HOT-Step",
-        }, $sha)
-    };
-}
-
-pub(super) const ASSETS: [(downloads::Asset, &str); 2] = [
-    weight!("yue2-lm-Q4_K_M-imat.gguf", 2_429_623_904, "9d46d4cc86d3d774c7bcf5dc547aa837a5a1bca107361d1bf7adf446cbaedf91"),
-    weight!("yue2-vae-standard-f32.gguf", 530_348_768, "c4ffc363b246f404c1d150075da4c41c4a031524036042ce45aeb500d4d5fe71"),
-];
-
 pub(super) fn payload(request: &mut CreateMusicJobRequest) -> anyhow::Result<Value> {
     ensure!(!request.style.trim().is_empty(), "Enter a YuE2 style prompt.");
     ensure!(
@@ -54,6 +38,12 @@ pub(super) fn payload(request: &mut CreateMusicJobRequest) -> anyhow::Result<Val
         ensure!((0.0..=20.0).contains(&cfg), "YuE2 guidance must be between 0 and 20.");
         body["cfg_scale"] = Value::from(cfg);
     }
+    if let Some(value) = request.parameters.get("cfg_lyrics") {
+        ensure!(request.semantic_tokens.is_none(), "Saved music tokens bypass lyrics guidance.");
+        ensure!(value.as_f64().is_some_and(|v| (0.0..=20.0).contains(&v)),
+            "YuE2 lyrics guidance must be between 0 and 20.");
+        body["cfg_lyrics"] = value.clone();
+    }
     if let Some(sampling) = sampling {
         for (key, value) in [
             ("semantic_temperature", serde_json::json!(sampling.temperature)),
@@ -73,6 +63,23 @@ pub(super) fn payload(request: &mut CreateMusicJobRequest) -> anyhow::Result<Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dual_guidance_is_optional_and_does_not_replace_style_guidance() {
+        let mut request: CreateMusicJobRequest = serde_json::from_value(serde_json::json!({
+            "style":"piano", "lyrics":"Hold the light", "cfg_scale":1.6
+        })).unwrap();
+        assert!(payload(&mut request).unwrap().get("cfg_lyrics").is_none());
+        request.parameters.insert("cfg_lyrics".into(), Value::from(0.0));
+        let body = payload(&mut request).unwrap();
+        assert_eq!(body["cfg_scale"], 1.6);
+        assert_eq!(body["cfg_lyrics"], 0.0);
+        request.parameters.insert("cfg_lyrics".into(), Value::from(21));
+        assert!(payload(&mut request).is_err());
+        request.parameters.insert("cfg_lyrics".into(), Value::from(2));
+        request.semantic_tokens = Some("1,2".into());
+        assert!(payload(&mut request).is_err());
+    }
 
     #[test]
     fn accepts_a_short_score_and_uses_the_protocol_fields() {

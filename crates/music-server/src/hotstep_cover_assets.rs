@@ -1,25 +1,28 @@
 //! SHA-pinned HOT-Step runtime and the shared HeartMuLa cover model files.
 use crate::downloads::{Asset, AssetKind, Downloader};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use crate::{AppState, ApiError, api_error, hardware::CudaBuild, music_recipes};
+use axum::{Json, http::StatusCode};
 
-const RUNTIME_FOLDER: &str = "hotstep-1.5.2-cpu";
-const REVISION: &str = "cdef1b0d67af";
-const WIN_URL: &str = "https://github.com/scragnog/HOT-Step-CPP/releases/download/v1.5.2/HOT-Step-CPP-v1.5.2-win-x64-cpu.zip";
+const RUNTIME_FOLDER: &str = "hotstep-1.6.0-cpu";
+const REVISION: &str = "335e378dca17";
+const CPU_RUNTIME_ID: &str = "hotstep-1.6.0-win-cpu";
+const WIN_URL: &str = "https://github.com/scragnog/HOT-Step-CPP/releases/download/v1.6.0/HOT-Step-CPP-v1.6.0-win-x64-cpu.zip";
 
 #[cfg(windows)]
 macro_rules! win_member {
     ($name:literal) => {
-        concat!("app/v1.5.2-cdef1b0d67af-cpu/engine/", $name)
+        concat!("app/v1.6.0-335e378dca17-cpu/engine/", $name)
     };
 }
 #[cfg(windows)]
 const WIN: Asset = Asset {
-    id: "hotstep-1.5.2-win-cpu",
-    label: "HOT-Step CPU runtime 1.5.2",
+    id: CPU_RUNTIME_ID,
+    label: "HOT-Step CPU runtime 1.6.0",
     kind: AssetKind::Runtime,
     url: WIN_URL,
-    relative_path: "runtime/HOT-Step-CPP-v1.5.2-win-x64-cpu.zip",
-    bytes: 158_725_706,
+    relative_path: "runtime/HOT-Step-CPP-v1.6.0-win-x64-cpu.zip",
+    bytes: 159_879_596,
     unzip_into: Some(RUNTIME_FOLDER),
     marker: "ace-server.exe",
     pick: &[
@@ -46,131 +49,191 @@ const WIN: Asset = Asset {
     note: "Native cover runtime, with the best CPU backend selected for this processor.",
 };
 
-macro_rules! model {
-    ($repo:literal, $revision:literal, $name:literal, $bytes:literal, $sha:literal) => {
-        (Asset {
-            id: $name, label: $name, kind: AssetKind::Model,
-            url: concat!("https://huggingface.co/", $repo, "/resolve/", $revision, "/", $name),
-            relative_path: concat!("models/", $name), bytes: $bytes, unzip_into: None,
-            marker: $name, pick: &[], vram_gb: None,
-            note: "HOT-Step HeartMuLa MuLaCover weights; codec and tokenizer are shared with HeartMuLa.",
-        }, $sha)
-    };
+/// A HOT-Step set of the component catalogue (`distribution/components-src/hotstep.json`) with each file's SHA-256.
+pub(super) fn set(id: &str) -> Vec<(&'static Asset, &'static str)> {
+    crate::components::hotstep_set_files(id).unwrap_or_else(|error| panic!("{error:#}"))
 }
 
-const MODELS: [(Asset, &str); 7] = [
-    model!(
-        "scragnog/HeartMuLa-GGUF",
-        "fa50b8e6a972214e6ea10decf711c252f88c8d4c",
-        "heartmula-mulacover-global-BF16.gguf",
-        7755339840,
-        "6b7a7d889242ae121f7c1b8d2a9ecd6de3d09eba9e831ee9bd42a0ce020f77a7"
-    ),
-    model!(
-        "scragnog/HeartMuLa-GGUF",
-        "fa50b8e6a972214e6ea10decf711c252f88c8d4c",
-        "heartmula-mulacover-local-BF16.gguf",
-        994370080,
-        "5d35548e2474ca5bcc28fde9ed54629ea80d14c8181abc5c1b5f990c84a810d3"
-    ),
-    model!(
-        "scragnog/HeartMuLa-GGUF",
-        "fa50b8e6a972214e6ea10decf711c252f88c8d4c",
-        "heartcodec-flow-Q8_0.gguf",
-        1609869536,
-        "f9b67fd65b6873c371b62680cd0ae2d3064d0b1081e8758a4f538d076734f83c"
-    ),
-    model!(
-        "scragnog/HeartMuLa-GGUF",
-        "fa50b8e6a972214e6ea10decf711c252f88c8d4c",
-        "heartcodec-scalar-decoder-F16.gguf",
-        167671648,
-        "cc53325408d2527b99f09cfdf65451bee72cb952b0c52ff135d673b4aacb087f"
-    ),
-    model!(
-        "scragnog/HeartMuLa-GGUF",
-        "fa50b8e6a972214e6ea10decf711c252f88c8d4c",
-        "heartcodec-rvq-F32.gguf",
-        17194624,
-        "d292f57cbcb204a06f998c8bf0f4a2ef671ba82b1a0071904d102435e3525b44"
-    ),
-    model!(
-        "scragnog/HeartMuLa-GGUF",
-        "fa50b8e6a972214e6ea10decf711c252f88c8d4c",
-        "heartmula-tokenizer.gguf",
-        7852064,
-        "d4881e7fd90d6bc80367d909cc1453da93b666f29d4ab89a8befbba00f4c3cb1"
-    ),
-    model!(
-        "Serveurperso/ACE-Step-1.5-GGUF",
-        "666ac70204440867d8c01ba4b119cc79c95b370a",
-        "Qwen3-Embedding-0.6B-BF16.gguf",
-        1196890592,
-        "6f57900773fbd447b2943bc8126e2dc68ed009151ba89a47c14d1be05d4c73df"
-    ),
-];
-
-pub(super) fn heartmula_shared() -> impl Iterator<Item = &'static Asset> {
-    MODELS.iter().map(|(asset, _)| asset).filter(|asset| matches!(asset.id,
-        "heartcodec-flow-Q8_0.gguf" | "heartcodec-scalar-decoder-F16.gguf" | "heartcodec-rvq-F32.gguf" | "heartmula-tokenizer.gguf"))
+/// The MuLaCover weights; the codec and tokenizer are HeartMuLa's.
+fn models() -> Vec<(&'static Asset, &'static str)> {
+    set("mulacover")
 }
 
 pub(super) fn sha256(url: &str) -> Option<&'static str> {
-    if url == WIN_URL {
-        return Some("92de8271d38f16922d44ba176bcad9bff71df24bae301ba3e2594a6c2893d4a3");
-    }
-    MODELS
-        .iter()
-        .find_map(|(asset, sha)| (asset.url == url).then_some(*sha))
+    (url == WIN_URL).then_some("1543439466a4ff42e982346842a30753ffdb8790327f43a71faf783cab205a23")
 }
 
 fn server_override() -> Option<std::ffi::OsString> {
     std::env::var_os("YUE_HOTSTEP_SERVER").filter(|path| !path.is_empty())
 }
 
-pub(super) fn managed_revision() -> Option<&'static str> {
-    (cfg!(windows) && server_override().is_none()).then_some(REVISION)
+#[derive(Default)]
+pub(super) struct Server {
+    pub path: Option<PathBuf>,
+    pub revision: Option<String>,
+    pub lyrics_guidance: bool,
+    pub files: Vec<&'static Asset>,
+    pub cuda: Option<CudaBuild>,
 }
 
-pub(super) fn server(downloader: &Downloader) -> Option<PathBuf> {
-    if let Some(path) = server_override() {
-        return Some(path.into());
+impl Server {
+    pub(super) async fn launch_device(&self, state: &AppState) -> anyhow::Result<crate::hotstep_runtime::LaunchDevice> {
+        let requested = state.engine_options.read().await.backend;
+        self.device_for(requested)
     }
-    #[cfg(windows)]
-    {
-        Some(downloader.runtime_dir(RUNTIME_FOLDER).join(WIN.marker))
+
+    fn device_for(&self, requested: music_engine::yue_server::ComputeBackend) -> anyhow::Result<crate::hotstep_runtime::LaunchDevice> {
+        use crate::hotstep_runtime::LaunchDevice;
+        use music_engine::yue_server::ComputeBackend::{Auto, Cpu};
+        if !self.files.iter().any(|asset| asset.id == CPU_RUNTIME_ID && asset.url == WIN_URL) {
+            return Ok(LaunchDevice::Classic);
+        }
+        anyhow::ensure!(matches!(requested, Auto | Cpu),
+            "The installed HOT-Step 1.6.0 runtime is CPU-only. Choose Auto or CPU in Settings, or install a HOT-Step runtime for the selected accelerator.");
+        Ok(LaunchDevice::CpuOnly)
     }
-    #[cfg(not(windows))]
-    {
-        let _ = downloader;
-        None
+
+    pub fn has_bundled_plugins(&self) -> bool {
+        self.revision.as_deref() == Some(REVISION)
     }
+
+    pub fn supports_lyrics_guidance(&self) -> bool {
+        self.lyrics_guidance
+    }
+
+    pub async fn resolve(state: &AppState) -> anyhow::Result<Self> {
+        if let Some(path) = server_override() {
+            return Ok(Self { path: Some(path.into()), ..Self::default() });
+        }
+        if let Some(server) = music_recipes::classic_server(state).await? {
+            return Ok(server);
+        }
+        // Existing signed catalogues predate the multi-backend server.
+        #[cfg(windows)]
+        return Ok(Self {
+            path: Some(state.hotstep_cover.runtime_dir(RUNTIME_FOLDER).join(WIN.marker)),
+            revision: Some(REVISION.into()), files: vec![&WIN], cuda: None,
+            lyrics_guidance: false,
+        });
+        #[cfg(not(windows))]
+        Ok(Self::default())
+    }
+
+    pub fn missing(&self, dl: &Downloader) -> Vec<&'static Asset> {
+        self.files.iter().copied().filter(|a| !dl.is_installed(a)).collect()
+    }
+
+    pub fn ready(&self, state: &AppState) -> bool {
+        self.path.as_ref().is_some_and(|p| p.is_file())
+            && self.missing(&state.hotstep_cover).is_empty()
+            && state.engine_runtime.missing(self.cuda).is_empty()
+    }
+
+    pub fn missing_bytes(&self, state: &AppState) -> u64 {
+        self.missing(&state.hotstep_cover).into_iter()
+            .chain(state.engine_runtime.missing(self.cuda)).map(|a| a.bytes).sum()
+    }
+}
+
+pub(super) async fn prepare(state: &AppState, scope: &str) -> Result<Server, (StatusCode, Json<ApiError>)> {
+    let unavailable = |e: anyhow::Error| api_error(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}"));
+    let server = Server::resolve(state).await.map_err(unavailable)?;
+    if server.revision.is_none() && !server.ready(state) {
+        return Err(api_error(StatusCode::SERVICE_UNAVAILABLE, "Configure a compatible HOT-Step server.".into()));
+    }
+    let shared = state.engine_runtime.downloader();
+    shared.clear_finished(scope).await;
+    if !state.engine_runtime.missing(server.cuda).is_empty() {
+        state.engine_runtime.install_missing_for(server.cuda, scope).await.map_err(unavailable)?;
+    }
+    Ok(server)
+}
+
+pub(super) async fn progress(state: &AppState, scope: &str) -> Option<crate::downloads::DownloadProgress> {
+    let shared = state.engine_runtime.downloader().active_for(scope).await;
+    if shared.as_ref().is_some_and(|p| !p.done || p.error.is_some()) { return shared; }
+    state.hotstep_cover.active_for(scope).await.or(shared)
 }
 
 pub(super) fn model_folder(downloader: &Downloader) -> PathBuf {
     downloader.root().join("models")
 }
 
-pub(super) fn missing(downloader: &Downloader) -> Vec<&'static Asset> {
-    let mut missing: Vec<_> = MODELS
-        .iter()
+pub(super) fn missing(downloader: &Downloader, server: &Server) -> Vec<&'static Asset> {
+    let mut missing: Vec<_> = models()
+        .into_iter()
         .map(|(asset, _)| asset)
         .filter(|asset| {
             !std::fs::metadata(downloader.path_of(asset))
                 .is_ok_and(|file| file.is_file() && file.len() == asset.bytes)
         })
         .collect();
-    missing.extend(missing_runtime(downloader));
+    missing.extend(server.missing(downloader));
     missing
 }
 
-pub(super) fn missing_runtime(downloader: &Downloader) -> Option<&'static Asset> {
-    #[cfg(windows)]
-    { (server_override().is_none() && !downloader.is_installed(&WIN)).then_some(&WIN) }
-    #[cfg(not(windows))]
-    { let _ = downloader; None }
+#[cfg(all(test, windows))]
+#[test]
+fn cpu_runtime_matches_the_v1_6_0_release() {
+    let archive = "HOT-Step-CPP-v1.6.0-win-x64-cpu.zip";
+    assert_eq!(WIN.url, format!("https://github.com/scragnog/HOT-Step-CPP/releases/download/v1.6.0/{archive}"));
+    assert_eq!(WIN.relative_path, format!("runtime/{archive}"));
+    assert_eq!(WIN.bytes, 159_879_596);
+    assert_eq!(WIN.unzip_into, Some("hotstep-1.6.0-cpu"));
+    assert_eq!(REVISION, "335e378dca17");
+    let member_prefix = format!("app/v1.6.0-{REVISION}-cpu/engine/");
+    assert!(WIN.pick.iter().all(|member| member.starts_with(&member_prefix)));
+    assert!(WIN.pick.contains(&format!("{member_prefix}ace-server.exe").as_str()));
+    assert_eq!(
+        crate::pin_sha::sha256(WIN.url),
+        Some("1543439466a4ff42e982346842a30753ffdb8790327f43a71faf783cab205a23"),
+    );
 }
 
-pub(super) fn ready(downloader: &Downloader) -> bool {
-    server(downloader).as_deref().is_some_and(Path::is_file) && missing(downloader).is_empty()
+#[cfg(all(test, windows))]
+#[test]
+fn hotstep_pinned_cpu_package_uses_cpu_in_auto_and_rejects_explicit_accelerators() {
+    use crate::hotstep_runtime::{LaunchDevice, configure_device};
+    use music_engine::yue_server::ComputeBackend::{Auto, Cpu, Cuda, Hip, Vulkan};
+    use std::{ffi::OsStr, process::Command};
+    let server = Server {
+        path: Some("pinned/ace-server.exe".into()),
+        files: vec![&WIN],
+        ..Server::default()
+    };
+    for (setting, inherited) in [(Auto, "CUDA0"), (Auto, "Vulkan0"), (Cpu, "CUDA0")] {
+        let mut command = Command::new(server.path.as_ref().unwrap());
+        command.env("GGML_BACKEND", inherited);
+        command.env("CUDA_VISIBLE_DEVICES", "GPU-parent");
+        command.env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+        let device = server.device_for(setting).unwrap();
+        assert_eq!(device, LaunchDevice::CpuOnly);
+        configure_device(&mut command, device, || panic!("a CPU-only package must not query the GPU plan")).unwrap();
+        let env = |key: &str| command.get_envs().find(|(name, _)| *name == OsStr::new(key)).unwrap().1;
+        assert_eq!(env("GGML_BACKEND"), Some(OsStr::new("CPU")));
+        assert_eq!(env("CUDA_VISIBLE_DEVICES"), Some(OsStr::new("-1")));
+        assert_eq!(env("CUDA_DEVICE_ORDER"), None);
+    }
+    for setting in [Cuda, Vulkan, Hip] {
+        let error = server.device_for(setting).unwrap_err();
+        assert!(error.to_string().contains("CPU-only"), "{error:#}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn hotstep_manual_server_does_not_inherit_the_cpu_package_capability() {
+    use crate::{gpu_plan_fixtures, hotstep_runtime::{LaunchDevice, configure_device}};
+    use music_engine::yue_server::ComputeBackend::Cuda;
+    let server = Server {
+        path: Some("override/ace-server.exe".into()),
+        revision: Some(REVISION.into()),
+        ..Server::default()
+    };
+    let device = server.device_for(Cuda).unwrap();
+    assert_eq!(device, LaunchDevice::Classic);
+    let mut command = std::process::Command::new(server.path.as_ref().unwrap());
+    configure_device(&mut command, device, || Ok(gpu_plan_fixtures::cuda((8, 9), None))).unwrap();
+    assert_eq!(gpu_plan_fixtures::env(&command, "GGML_BACKEND"), Some(std::ffi::OsStr::new("CUDA0")));
+    assert_eq!(gpu_plan_fixtures::env(&command, "CUDA_VISIBLE_DEVICES"), Some(std::ffi::OsStr::new(gpu_plan_fixtures::UUID)));
 }

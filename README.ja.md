@@ -1,16 +1,30 @@
-# YuE2 Studio
+<img src="docs/logo.png" alt="" width="112" height="112" />
 
-[English](README.md) · [Русский](README.ru.md) · [中文](README.zh.md) · **日本語** · [한국어](README.ko.md) · [Português](README.pt.md)
+# Ultimate Music Studio (UMS)
 
-YuE2、ACE-Step、MiniMax をひとつの音楽スタジオで。曲とプレイリストを取り込み、テイクを聴き比べ、RVC で別の歌声を試せます。
+*All models. All engines. One studio.* · **ex YuE2 Studio**
 
-[YuE2 Studio をダウンロード](https://github.com/timoncool/YuE2-Studio/releases/latest) · [プロジェクトサイト](https://timoncool.github.io/YuE2-Studio/ja.html) · [プロジェクトを支援](DONATE.ja.md)
+[English](README.md) · [Русский](README.ru.md) · [中文](README.zh.md) · **日本語** · [한국어](README.ko.md) · [Português](README.pt.md) · [Magyar](README.hu.md)
+
+YuE2、ACE Music V1 Flash、ACE-Step、MiniMax をひとつの音楽スタジオで。曲とプレイリストを取り込み、テイクを聴き比べ、RVC で別の歌声を試せます。
+
+[Ultimate Music Studio をダウンロード](https://github.com/timoncool/YuE2-Studio/releases/latest) · [プロジェクトサイト](https://timoncool.github.io/YuE2-Studio/ja.html) · [プロジェクトを支援](DONATE.ja.md)
 
 ## 最初の曲を作る
 
 Windows x64 にはインストーラーとポータブル ZIP、Linux x86-64 には DEB と AppImage、Apple Silicon 搭載 Mac には DMG を用意しています。初回起動時に、選択したモデルに必要なコンポーネントと重みをインストールします。
 
-**作成** を開き、YuE2 とインストール済みのプロファイルを選びます。スタイルと歌詞を入力するか、サンプルを読み込みます。**作成** を押すと、完成した曲を **ライブラリ** で再生できます。
+### 6.0 · ACE Music V1 Flash
+
+作成画面で ACE Music V1 Flash を選びます。まずは Serveurperso で低 VRAM 設定を自動にします。10 種類のプリセットのうち、必要なのは 1 つだけです。HOT-Step や audio.cpp も使えます。
+
+まずは 30 秒で試します。スタイルに「シンセポップ、108 BPM、温かいベース、澄んだ鍵盤」と入力し、[Verse] と [Chorus] の下に歌詞を書きます。インストなら歌詞は空欄にします。
+
+ABC をオンにすると先に楽譜を作り、オフなら直接音楽を生成します。自作の ABC は Serveurperso で入力できます。以前の曲を Flash で試すには、プロンプトを再利用し、モデルを切り替えて新しい曲を作成します。再レンダリングでは元のエンジンが使われます。
+
+6.0 では YuE2 用 Ruach FTW 4.6B v1 と v2、歌詞の全画面編集、ダイナミクス・周波数バランス・ステレオ幅のローカル分析も追加しました。 [Flash ガイド（英語）](guides/en/creating-music.md#ace-music-v1-flash)
+
+**作成** を開き、ACE Music V1 Flash とインストール済みのプロファイルを選びます。スタイルと歌詞を入力するか、サンプルを読み込みます。**作成** を押すと、完成した曲を **ライブラリ** で再生できます。
 
 ## ライブラリを移行する
 
@@ -18,6 +32,6 @@ Windows x64 にはインストーラーとポータブル ZIP、Linux x86-64 に
 
 [はじめかた](https://timoncool.github.io/YuE2-Studio/ja.html#start) · [できること](https://timoncool.github.io/YuE2-Studio/ja.html#features) · [性能ベンチマーク](https://timoncool.github.io/YuE2-Studio/ja.html#speed) · [スクリーンショット](https://timoncool.github.io/YuE2-Studio/ja.html#screenshots) · [サンプル](https://timoncool.github.io/YuE2-Studio/ja.html#listen)
 
-[インストールと移行 (英語)](guides/en/getting-started.md) · [曲を作る (英語)](guides/en/creating-music.md) · [モデルと実行環境 (英語)](guides/en/models-and-runtimes.md) · [性能ベンチマーク (英語)](guides/en/benchmarks.md) · [MCP と開発 (英語)](guides/en/automation-and-development.md) · [画面・試聴 (英語)](guides/en/showcase.md) · [コミュニティ (英語)](guides/en/community.md)
+[インストールと移行 (英語)](guides/en/getting-started.md) · [曲を作る (英語)](guides/en/creating-music.md) · [モデルと実行環境 (英語)](guides/en/models-and-runtimes.md) · [MCP と開発 (英語)](guides/en/automation-and-development.md) · [画面・試聴 (英語)](guides/en/showcase.md) · [コミュニティ (英語)](guides/en/community.md)
 
 [![YuE2、MiniMax Music3、ACE-Step、HOT-Step、audio.cpp のエンジン（英語インターフェース）](docs/screenshots/en-18-music-engines.webp)](https://timoncool.github.io/YuE2-Studio/ja.html#screenshots)

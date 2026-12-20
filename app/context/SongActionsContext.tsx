@@ -1,5 +1,6 @@
 import React, { createContext, useContext } from 'react';
 import { Song } from '../types';
+import type { ReuseSeedMode } from '../services/generationInputs';
 
 /** Whether the user may change a song: every song the studio made is theirs, and any with their id. */
 export function ownsSong(user: { id?: string } | null | undefined, song: Song): boolean {
@@ -12,13 +13,15 @@ export function ownsSong(user: { id?: string } | null | undefined, song: Song): 
  * details and the player all offer the same actions.
  */
 export interface SongActions {
-  reusePrompt?: (song: Song) => void;
+  reusePrompt?: (song: Song, seedMode?: ReuseSeedMode) => void;
   replay?: (song: Song) => void;
   exportVideo?: (song: Song) => void;
   addToPlaylist?: (song: Song) => void;
   addToAlbum?: (song: Song) => void;
   remove?: (song: Song) => void;
   update?: (song: Song) => void;
+  rateSong?: (id: string, rating: number | null) => void;
+  unlikeSongs?: (ids: string[]) => void;
   /** Puts songs right after the one playing (next) or at the end of the queue. */
   queue?: (songs: Song[], next: boolean) => void;
 }

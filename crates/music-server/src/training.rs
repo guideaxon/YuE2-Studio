@@ -18,6 +18,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::RwLock;
 
 use crate::downloads::{Asset, AssetKind, Downloader};
+use crate::rvc_burn::{self, training_failed};
 use crate::unix_millis;
 
 /// The downloader scope the training page reads its progress under.
@@ -206,7 +207,8 @@ fn dataset_format() -> String {
     "music-dataset-v1".into()
 }
 
-pub use yue_train::Recipe;
+mod recipe_schema;
+pub use recipe_schema::Recipe;
 
 /// Separates the vocals of a song for lyric timing; the studio's separator.
 pub trait VocalSeparator: Send + Sync {
@@ -222,15 +224,33 @@ const VOCALS_STAGE: &str = "vocals";
 pub enum RunStatus {
     Running,
     Done,
+    Completed,
     Failed,
     Cancelled,
     /// The studio closed while it ran.
     Interrupted,
 }
 
-/// The device of the last "[Load] <part> backend: <device>" line a trainer
-/// wrote. The "DiT" part is not one: the trainer keeps that copy of the base
-/// in memory and computes on the card, and does not start without a card.
+fn training_gpu_command(command: &mut std::process::Command, card: &crate::CudaLaunchGpu) {
+    use music_engine::yue_server::{ChildGpu, apply_child_gpu};
+    apply_child_gpu(command, ChildGpu::Cuda(&card.uuid));
+    command.env("GGML_BACKEND", "CUDA0");
+}
+
+#[test]
+fn training_gpu_spawn_uses_the_card_of_each_start() {
+    for uuid in ["GPU-00000000-0000-0000-0000-000000000001", "GPU-00000000-0000-0000-0000-000000000002"] {
+        let card = crate::hardware::NvidiaCard { index: 1, uuid: uuid.into(), name: "NVIDIA".into(), memory_gb: 8.0 };
+        let gpu = crate::CudaLaunchGpu::resolve(&card, |_, _| Ok(format!("{uuid}, 8.6, 581.29, 8192, 6144"))).unwrap();
+        let mut command = std::process::Command::new("trainer");
+        training_gpu_command(&mut command, &gpu);
+        for (key, value) in [("CUDA_VISIBLE_DEVICES", uuid), ("CUDA_DEVICE_ORDER", "PCI_BUS_ID"), ("GGML_BACKEND", "CUDA0")] {
+            assert!(command.get_envs().any(|(name, env)| name == key && env == Some(std::ffi::OsStr::new(value))));
+        }
+    }
+}
+
+/// The GPU that computes, not the CPU copy of the base weights reported on the "DiT" line.
 fn trainer_device(log: &str) -> Option<String> {
     log.lines().rev().find_map(|line| {
         let rest = line.trim().strip_prefix("[Load] ")?;
@@ -264,6 +284,8 @@ pub struct Run {
     pub steps: Vec<TrainingStepRecord>,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     pub created_at: String,
     #[serde(default)]
     pub finished_at: Option<String>,
@@ -280,52 +302,47 @@ pub struct Run {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hotstep_heartmula_settings: Option<crate::hotstep_sa3_training::Settings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flash_settings: Option<flash::RunSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rvc_burn_settings: Option<crate::rvc_burn::Settings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rvc_voice_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_error: Option<VoiceInstallError>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceInstallError {
+    pub code: String,
+    pub error: String,
 }
 
 pub(super) const BUILTIN_TRAINER: &str = "music-train-bundled";
+const RETAINED_TRAINER: &str = "music-train-5.5";
+const NATIVE_TRAINER_VERSION: &str = "60b27f5ca0b176d5ee20c98f28058e4dc89761db";
 const YUE2_STATE_FORMAT: &str = "yue2-joint-state-v1";
-const PREVIOUS_BUILTIN_VERSION: &str = "75923e70036e3f36653e4d9f4d4e8c5e23c73dfb";
-const CURRENT_BUILTIN_VERSION: &str = "479cbeb8f5e7de98f85f2ac8c3da305cb73839e8";
+const PREVIOUS_BUILTIN_VERSION: &str = "479cbeb8f5e7de98f85f2ac8c3da305cb73839e8";
+const BUILTIN_55_VERSION: &str = "a67f6cbaa52b444457704118f7b8c01bf31df567";
 const STOCK_BASE: &str = "stock";
 const OWN_BASE_PREFIX: &str = "own:";
 pub(super) const BASE_SCOPE: &str = "training-base";
 const RUACH_TW_BASE: &str = "ruach-rs-tw-2.0x0.75";
 const RUACH_FW_BASE: &str = "ruach-rs-fw-2.4x0.75";
+const RUACH_FTW_BASE: &str = "ruach-rs-ftw-4.6b";
+const RUACH_FTW_V2_BASE: &str = "ruach-rs-ftw-4.6b-v2";
+fn ftw_model(id: &str) -> Option<&'static str> {
+    match id {
+        RUACH_FTW_BASE => Some(crate::model_manager::FTW_MODEL),
+        RUACH_FTW_V2_BASE => Some(crate::model_manager::FTW_V2_MODEL),
+        _ => None,
+    }
+}
+mod native_bases;
+pub(crate) mod flash;
 
-static ALTERNATE_BASES: [(Asset, &str); 2] = [
-    (Asset {
-        id: RUACH_TW_BASE,
-        label: "Ruach RS-TW 2.0×0.75",
-        kind: AssetKind::Model,
-        url: "https://huggingface.co/goldhub/YuE2-RS-Finetunes/resolve/8ba3e2ce05ef2d8b712a832a1c7eb016e39931dd/comfyui/yue2_3b_RS-TW-2.0x0.75_int8_convrot.safetensors",
-        relative_path: "models/yue2_3b_RS-TW-2.0x0.75_int8_convrot.safetensors",
-        bytes: 3_960_939_304,
-        unzip_into: None,
-        marker: "",
-        pick: &[],
-        vram_gb: None,
-        note: "CC BY-NC-SA 4.0 · INT8 ConvRot",
-    }, "df6fe26462320cae9378520f163b0ce73292252ac9059dc24a530d95ee1782ab"),
-    (Asset {
-        id: RUACH_FW_BASE,
-        label: "Ruach RS-FW 2.4×0.75",
-        kind: AssetKind::Model,
-        url: "https://huggingface.co/goldhub/YuE2-RS-Finetunes/resolve/8ba3e2ce05ef2d8b712a832a1c7eb016e39931dd/comfyui/yue2_3b_RS-FW-2.4x0.75_int8_convrot.safetensors",
-        relative_path: "models/yue2_3b_RS-FW-2.4x0.75_int8_convrot.safetensors",
-        bytes: 3_960_939_152,
-        unzip_into: None,
-        marker: "",
-        pick: &[],
-        vram_gb: None,
-        note: "CC BY-NC-SA 4.0 · INT8 ConvRot",
-    }, "4dc75ef96b09cb14e652ebf8b0e2a4afb143ac5d60bec13ae2003d5ff43016c2"),
-];
-
-pub(super) fn base_asset_sha(url: &str) -> Option<&'static str> {
-    ALTERNATE_BASES.iter().find(|(asset, _)| asset.url == url).map(|(_, sha)| *sha)
+/// The finetunes a run can start from besides the stock base: catalogue entries.
+fn alternate_bases() -> impl Iterator<Item = &'static Asset> {
+    [RUACH_TW_BASE, RUACH_FW_BASE, RUACH_FTW_BASE, RUACH_FTW_V2_BASE].into_iter().filter_map(|id| crate::components::asset(id).ok())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,6 +361,7 @@ impl TrainingBaseIdentity {
         }
         match self.id.as_str() {
             STOCK_BASE => crate::model_manager::stock_backbone_sha(sha),
+            id if ftw_model(id).is_some() || id.starts_with(native_bases::PREFIX) => self.matches_native_family(sha),
             RUACH_TW_BASE => matches!(sha,
                 "1795d9efd601a43b87c30ca16f0d31f96e66d60b5a96dafb6d640819855b2d86" |
                 "fed75c6ffe7c65e30e2a11b4002c7599d214cf514c9cd40db15456e8531da701" |
@@ -394,6 +412,28 @@ pub struct TrainerIdentity {
 }
 
 impl TrainerIdentity {
+    /// Resolve the package from the saved version, not from the current GPU:
+    /// the selected CUDA build can change between stages.
+    fn builtin_package(&self) -> Option<bool> {
+        if self.id != BUILTIN_TRAINER || self.generation.is_some() {
+            return None;
+        }
+        if self.version == trainer_source().commit {
+            Some(false)
+        } else if self.version == retained_source().commit {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    fn supports_native_bases(&self) -> bool {
+        if self.generation.is_none() {
+            return self.id == BUILTIN_TRAINER && self.version == trainer_source().commit && native_bases_available();
+        }
+        catalogue_schema_for(self).is_some_and(|schema| schema.runtime.is_some_and(|runtime| runtime.supports_native_bases))
+    }
+
     fn can_resume(&self, saved: &Self) -> bool {
         if self.id != saved.id || self.generation != saved.generation {
             return false;
@@ -402,8 +442,64 @@ impl TrainerIdentity {
             || (self.id == BUILTIN_TRAINER
                 && self.generation.is_none()
                 && saved.version == PREVIOUS_BUILTIN_VERSION
-                && self.version == CURRENT_BUILTIN_VERSION)
+                && self.version == BUILTIN_55_VERSION)
     }
+}
+
+pub(super) fn is_catalogue_trainer(id: Option<&str>) -> bool {
+    id.is_some_and(|id| id.starts_with("catalogue-"))
+}
+
+pub(crate) fn valid_catalogue(value: &serde_json::Value) -> bool {
+    recipe_schema::valid_catalogue(value)
+}
+
+fn catalogue_identity(schema: &recipe_schema::Schema, digest: &str) -> TrainerIdentity {
+    TrainerIdentity {
+        id: schema.trainer_id.clone(), version: schema.trainer_version.clone(), generation: Some(digest.into()),
+        optimizer_format: YUE2_STATE_FORMAT.into(), weights_revision: yue_train::WEIGHTS_REVISION.into(),
+    }
+}
+
+fn catalogue_schema_for(identity: &TrainerIdentity) -> Option<recipe_schema::Schema> {
+    let schema = recipe_schema::catalogue().into_iter().find(|schema| {
+        schema.trainer_id == identity.id && schema.trainer_version == identity.version
+    })?;
+    let (_, digest) = recipe_schema::package(&schema).ok()?;
+    let selected = catalogue_identity(&schema, digest);
+    selected.can_resume(identity).then_some(schema)
+}
+
+fn resolve_recipe_extension(recipe: &mut Recipe, identity: &TrainerIdentity, continuing: bool) -> Result<()> {
+    if identity.generation.is_none() {
+        anyhow::ensure!(recipe.extension.is_none(), "This trainer does not support extra recipe settings.");
+        return Ok(());
+    }
+    // Never add a new default retroactively to a saved run that began without any settings.
+    if continuing && recipe.extension.is_none() { return Ok(()); }
+    let schema = catalogue_schema_for(identity).context("The signed trainer or its settings changed. Refresh the trainer and try again.")?;
+    recipe.extension = schema.validate_extension(recipe.extension.as_ref())?;
+    Ok(())
+}
+
+async fn check_catalogue_trainer_abi(path: &Path, libraries: Option<&Path>, identity: &TrainerIdentity) -> Result<()> {
+    if identity.generation.is_none() { return Ok(()); }
+    let mut command = tokio::process::Command::new(path);
+    if let Some(libraries) = libraries {
+        let mut paths = vec![libraries.to_path_buf()];
+        paths.extend(std::env::var_os("PATH").iter().flat_map(std::env::split_paths));
+        if let Ok(path) = std::env::join_paths(paths) { command.env("PATH", path); }
+    }
+    if let Some(path) = music_core::process::own_libraries_first(path) {
+        command.env("LD_LIBRARY_PATH", path);
+    }
+    dub_core::proc::outside_appimage(command.as_std_mut());
+    command.arg("studio-training-abi").stdin(std::process::Stdio::null()).env_remove(recipe_schema::ENV).kill_on_drop(true);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(8), command.output()).await
+        .context("The signed trainer did not answer its compatibility probe.")??;
+    anyhow::ensure!(result.status.success() && recipe_schema::supports_abi(&result.stdout, &identity.version),
+        "The signed trainer does not advertise the expected recipe ABI and version.");
+    Ok(())
 }
 
 /// The run trained on from the checkpoint at `from` up to `to` steps.
@@ -440,10 +536,13 @@ pub struct CardHooks {
 
 pub struct Training {
     root: PathBuf,
+    generation_models: PathBuf,
     engine: String,
     downloader: Downloader,
     /// The run in progress, with its trainer process to stop.
     active: RwLock<Option<Active>>,
+    /// Interrupted songs can be resumed once the trainer gives back the card.
+    card_released: tokio::sync::Notify,
     /// Held over each read-change-write of a `run.json` or `dataset.json`, so
     /// two edits never write over each other.
     edits: std::sync::Mutex<()>,
@@ -472,6 +571,12 @@ struct TrainerSource {
     asset: String,
     /// Size of the released archive.
     bytes: u64,
+    linux_asset: String,
+    linux_bytes: u64,
+    linux_sha256: String,
+    linux_cuda12_asset: String,
+    linux_cuda12_bytes: u64,
+    linux_cuda12_sha256: String,
     /// The captioner's archive can have its own immutable filename.
     caption_asset: String,
     /// Size of the captioner's archive in the same release.
@@ -486,9 +591,17 @@ fn trainer_source() -> &'static TrainerSource {
     SOURCE.get_or_init(|| serde_json::from_str(include_str!("../../../engines/music-train-source.json")).expect("engines/music-train-source.json is valid"))
 }
 
-/// Where HOT-Step's tools unpack: the trainer, the captioner and the MIDI
-/// transcriber are one build of one commit and share its ggml, so the training
-/// pack and Audio to MIDI download it once into the same folder.
+fn native_bases_available() -> bool {
+    trainer_source().commit == NATIVE_TRAINER_VERSION
+}
+
+fn retained_source() -> &'static TrainerSource {
+    static SOURCE: OnceLock<TrainerSource> = OnceLock::new();
+    SOURCE.get_or_init(|| serde_json::from_str(include_str!("../../../engines/music-train-5.5-source.json")).expect("valid retained trainer"))
+}
+
+/// Where HOT-Step's tools unpack. On Windows the trainer, captioner and MIDI
+/// transcriber share a single build and set of ggml libraries.
 pub fn tools_root(data_root: &Path) -> PathBuf {
     data_root.join("hotstep")
 }
@@ -502,7 +615,8 @@ pub const TOOLS_FOLDER_PREFIX: &str = "hotstep-tools";
 /// today's release and the compatible retained trainer stay.
 fn remove_older_tool_folders(downloader: &Downloader, current_folder: &str, retained: Option<&str>, legacy_prefix: &str) {
     let current = downloader.runtime_dir(current_folder);
-    let keep = |name: &str| Some(name) == retained || name == current_folder || name.starts_with(&format!("{current_folder}-"));
+    let keep = |name: &str| Some(name) == retained || name == current_folder || name.starts_with(&format!("{current_folder}-"))
+        || name == retained_source().release_tag || name.starts_with(&format!("{}-linux-", retained_source().release_tag));
     let sweep = |directory: &Path, prefix: &str| {
         let Ok(entries) = std::fs::read_dir(directory) else { return };
         for entry in entries.flatten() {
@@ -539,28 +653,48 @@ fn trainer_folder() -> &'static str {
 // built-in archive's record and runtime independent during the current upgrade.
 const PREVIOUS_TRAINER: Asset = Asset {
     id: "music-train",
-    label: "Trainer (HOT-Step 75923e70)",
+    label: "Trainer (HOT-Step 479cbeb8)",
     kind: AssetKind::Runtime,
-    url: "https://github.com/timoncool/YuE2-Studio/releases/download/hotstep-tools-75923e70-xcr0/hotstep-tools-xcr0-cuda-windows-x64.zip",
-    relative_path: "hotstep-tools-xcr0-cuda-windows-x64.zip",
-    bytes: 125_410_660,
-    unzip_into: Some("hotstep-tools-75923e70-xcr0"),
+    url: "https://github.com/timoncool/YuE2-Studio/releases/download/hotstep-tools-479cbeb8-xcr0/hotstep-tools-479cbeb8-xcr0-cuda-windows-x64.zip",
+    relative_path: "hotstep-tools-479cbeb8-xcr0-cuda-windows-x64.zip",
+    bytes: 125_490_974,
+    unzip_into: Some("hotstep-tools-479cbeb8-xcr0"),
     marker: "music-train.exe",
     pick: &[],
     vram_gb: None,
     note: "",
 };
 
+const PREVIOUS_CUDA12_BACKEND: Asset = Asset {
+    id: "music-train-cuda12",
+    label: "HOT-Step CUDA 12 (479cbeb8 trainer)",
+    kind: AssetKind::Runtime,
+    url: "https://github.com/timoncool/YuE2-Studio/releases/download/hotstep-trainer-75923e70-cuda12/hotstep-trainer-cuda12-backend-windows-x64.zip",
+    relative_path: "hotstep-trainer-cuda12-backend-windows-x64.zip",
+    bytes: 116_410_071,
+    unzip_into: Some("hotstep-trainer-75923e70-cuda12"),
+    marker: "ggml-cuda.dll",
+    pick: &[],
+    vram_gb: None,
+    note: "",
+};
+
 pub(super) fn cuda12_backend() -> &'static Asset {
+    trainer_backend(false)
+}
+
+pub(super) fn trainer_backend(retained: bool) -> &'static Asset {
     static BACKEND: OnceLock<Asset> = OnceLock::new();
-    BACKEND.get_or_init(|| {
-        let source = trainer_source();
+    static RETAINED: OnceLock<Asset> = OnceLock::new();
+    let backend = if retained { &RETAINED } else { &BACKEND };
+    backend.get_or_init(|| {
+        let source = if retained { retained_source() } else { trainer_source() };
         Asset {
             id: "music-train-cuda12",
             label: "HOT-Step CUDA 12",
             kind: AssetKind::Runtime,
             url: Box::leak(format!("https://github.com/timoncool/YuE2-Studio/releases/download/{}/{}", source.cuda12_backend_tag, source.cuda12_backend_asset).into_boxed_str()),
-            relative_path: &source.cuda12_backend_asset,
+            relative_path: Box::leak(format!("{}/{}", source.cuda12_backend_tag, source.cuda12_backend_asset).into_boxed_str()),
             bytes: source.cuda12_backend_bytes,
             unzip_into: Some(&source.cuda12_backend_tag),
             marker: "ggml-cuda.dll",
@@ -594,41 +728,94 @@ fn stage_cuda12_trainer(base: &Path, backend: &Path, directory: &Path) -> Result
     Ok(directory.join(name))
 }
 
-/// Everything training needs: the trainer, released beside the studio, and
-/// the engine's weights for it.
+/// Released downloads for the training pack. Before its Linux archive is
+/// published, the trainer is shown separately as unavailable to install.
 pub(crate) fn pack() -> &'static [Asset] {
-    static PACK: OnceLock<Vec<Asset>> = OnceLock::new();
-    PACK.get_or_init(|| {
+    let pack = selected_pack();
+    if cfg!(target_os = "linux") && pack[0].bytes == 0 { &pack[1..] } else { pack }
+}
+
+fn selected_pack() -> &'static [Asset] {
+    selected_version(false)
+}
+
+fn selected_version(retained: bool) -> &'static [Asset] {
+    versioned_pack(if cfg!(target_os = "linux") { crate::trainer_cuda_build() } else { None }, retained)
+}
+
+pub(super) fn retained_choice(id: Option<&str>) -> Result<bool> {
+    match id {
+        None | Some(BUILTIN_TRAINER) => Ok(false),
+        Some(RETAINED_TRAINER) if trainer_source().commit != retained_source().commit && !cfg!(target_os = "macos")
+            && std::env::var_os("YUE_TRAIN_BIN").is_none() => Ok(true),
+        _ => bail!("Unknown or unavailable YuE2 trainer. Refresh the list of trainers."),
+    }
+}
+
+fn pack_for(build: Option<crate::hardware::CudaBuild>) -> &'static [Asset] {
+    versioned_pack(build, false)
+}
+
+fn versioned_pack(build: Option<crate::hardware::CudaBuild>, retained: bool) -> &'static [Asset] {
+    static PACK: crate::components::Pack = crate::components::Pack::new();
+    static LINUX_CUDA12: crate::components::Pack = crate::components::Pack::new();
+    static OLD: crate::components::Pack = crate::components::Pack::new();
+    static OLD_LINUX_CUDA12: crate::components::Pack = crate::components::Pack::new();
+    let cuda12 = cfg!(target_os = "linux") && build == Some(crate::hardware::CudaBuild::Cuda12);
+    let pack = match (retained, cuda12) {
+        (false, false) => &PACK, (false, true) => &LINUX_CUDA12,
+        (true, false) => &OLD, (true, true) => &OLD_LINUX_CUDA12,
+    };
+    pack.get(|required| {
         let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
-        let source = trainer_source();
+        let source = if retained { retained_source() } else { trainer_source() };
+        let (archive, bytes, folder, marker) = if cfg!(target_os = "linux") {
+            let (archive, bytes, profile) = if cuda12 {
+                (&source.linux_cuda12_asset, source.linux_cuda12_bytes, "cuda12")
+            } else {
+                (&source.linux_asset, source.linux_bytes, "cuda13")
+            };
+            (archive.as_str(), bytes, leak(format!("{}-linux-{profile}", source.release_tag)), "music-train")
+        } else {
+            (source.asset.as_str(), source.bytes, source.release_tag.as_str(), source.shipped_as.as_str())
+        };
         let mut assets = vec![Asset {
             id: "music-train",
             label: leak(format!("Trainer (HOT-Step {})", &source.commit[..8])),
             kind: AssetKind::Runtime,
-            url: leak(format!("https://github.com/timoncool/YuE2-Studio/releases/download/{}/{}", source.release_tag, source.asset)),
-            relative_path: leak(source.asset.clone()),
-            bytes: source.bytes,
-            unzip_into: Some(trainer_folder()),
-            marker: leak(source.shipped_as.clone()),
+            url: leak(format!("https://github.com/timoncool/YuE2-Studio/releases/download/{}/{archive}", source.release_tag)),
+            relative_path: archive,
+            bytes,
+            unzip_into: Some(folder),
+            marker,
             pick: &[],
             vram_gb: None,
             note: "",
         }];
-        assets.extend(yue_train::TRAINING_FILES.iter().map(|file| Asset {
-            id: file.id,
-            label: file.label,
-            kind: AssetKind::Model,
-            url: leak(yue_train::training_file_url(file)),
-            relative_path: leak(format!("models/{}", file.file)),
-            bytes: file.bytes,
-            unzip_into: None,
-            marker: "",
-            pick: &[],
-            vram_gb: None,
-            note: "",
-        }));
+        assets.extend(yue_train::TRAINING_FILES.iter().map(|file| *required(file.id)));
         assets
     })
+}
+
+pub(super) fn linux_trainer_sha256(asset: &Asset) -> Option<&'static str> {
+    if !cfg!(target_os = "linux") || asset.id != "music-train" || asset.kind != AssetKind::Runtime {
+        return None;
+    }
+    linux_trainer_url_sha256(asset.url)
+}
+
+pub(super) fn linux_trainer_url_sha256(url: &str) -> Option<&'static str> {
+    if !url.starts_with("https://github.com/timoncool/YuE2-Studio/releases/download/hotstep-tools-") {
+        return None;
+    }
+    for source in [trainer_source(), retained_source()] {
+        for (file, hash) in [(&source.linux_cuda12_asset, &source.linux_cuda12_sha256), (&source.linux_asset, &source.linux_sha256)] {
+            if !file.is_empty() && hash.len() == 64 && url == format!("https://github.com/timoncool/YuE2-Studio/releases/download/{}/{file}", source.release_tag) {
+                return Some(hash);
+            }
+        }
+    }
+    None
 }
 
 /// The captioner, beside the trainer whose ggml it shares. Picked out of its
@@ -668,23 +855,10 @@ fn bundled_captioner() -> Option<PathBuf> {
 /// scragnog) for what it hears and Beat This! (CPJKU, MIT; ONNX by
 /// mosynthkey) for the beat.
 pub(crate) fn listen_pack() -> &'static [Asset] {
-    static PACK: OnceLock<Vec<Asset>> = OnceLock::new();
-    PACK.get_or_init(|| {
+    static PACK: crate::components::Pack = crate::components::Pack::new();
+    PACK.get(|required| {
         let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
         let source = trainer_source();
-        let model = |id: &'static str, label: &'static str, url: &'static str, path: &'static str, bytes: u64| Asset {
-            id,
-            label,
-            kind: AssetKind::Model,
-            url,
-            relative_path: path,
-            bytes,
-            unzip_into: None,
-            marker: "",
-            pick: &[],
-            vram_gb: None,
-            note: "",
-        };
         vec![
             Asset {
                 id: "ace-caption",
@@ -699,36 +873,26 @@ pub(crate) fn listen_pack() -> &'static [Asset] {
                 vram_gb: None,
                 note: "",
             },
-            model(
-                "moss-audio",
-                "MOSS-Music audio tower (F16)",
-                "https://huggingface.co/scragnog/MOSS-Music-8B-Instruct-GGUF/resolve/9fe86435bd542bf29cbf4984e9e0ab0ea8ca7e00/moss-aud-f16.gguf",
-                "models/moss/moss-aud-f16.gguf",
-                1_724_480_640,
-            ),
-            model(
-                "moss-lm",
-                "MOSS-Music 8B (Q8_0)",
-                "https://huggingface.co/scragnog/MOSS-Music-8B-Instruct-GGUF/resolve/9fe86435bd542bf29cbf4984e9e0ab0ea8ca7e00/moss-lm-q8_0.gguf",
-                "models/moss/moss-lm-q8_0.gguf",
-                8_709_513_792,
-            ),
-            model(
-                "moss-lm-q4",
-                "MOSS-Music 8B (Q4_K_M)",
-                "https://huggingface.co/nerualdreming/MOSS-Music-8B-Instruct-GGUF/resolve/0b4eac01086c26baf93238aa8b142ec07b3ae56d/moss-lm-q4_k_m.gguf",
-                "models/moss/moss-lm-q4_k_m.gguf",
-                5_188_223_648,
-            ),
-            model(
-                "beat-this",
-                "Beat This! (tempo)",
-                "https://github.com/mosynthkey/beat_this_cpp/raw/07ab790a9ec2eda8093d52d249e3ec4f0510ee72/onnx/beat_this.onnx",
-                "models/audio-facts/beat_this.onnx",
-                83_077_778,
-            ),
+            *required("moss-audio"),
+            *required("moss-lm"),
+            *required("moss-lm-q4"),
+            *required("beat-this"),
         ]
     })
+}
+
+
+/// The listening pack for this way of hearing. Where the song is heard on the card, the
+/// captioner comes in the CUDA trainer archive (it carries `ace-caption.exe` with the CUDA
+/// ggml); its own archive has no CUDA backend and would describe on the processor.
+fn listen_files_for(hearing: crate::listen::Hearing) -> impl Iterator<Item = &'static Asset> {
+    let on_card = cfg!(windows) && hearing.on_card;
+    let trainer = on_card.then(|| &pack()[0]);
+    listen_pack()
+        .iter()
+        .filter(move |asset| !asset.id.starts_with("moss-lm") || asset.relative_path.ends_with(hearing.lm))
+        .filter(move |asset| !(on_card && asset.marker == CAPTIONER))
+        .chain(trainer)
 }
 
 fn now() -> String {
@@ -771,9 +935,38 @@ fn joint_checkpoint_paths(mut stage: yue_train::TrainingStage) -> Result<yue_tra
 struct TrainerFailure {
     file_error: Option<String>,
     summary: String,
+    ort_cuda_unavailable: bool,
+    panic_detail_pending: bool,
 }
 
 impl TrainerFailure {
+    fn observe_rvc(&mut self, line: &str) {
+        // rvc-core registers CUDA followed by CPU for the ONNX feature
+        // extractors. ort rc.13 logs a recoverable registration failure at
+        // ERROR level. It is not the exit reason of the Burn trainer.
+        if line.contains("An error occurred when attempting to register")
+            && line.contains("CUDAExecutionProvider")
+            && line.contains("CUDA execution provider is not enabled in this build")
+        {
+            self.ort_cuda_unavailable = true;
+            return;
+        }
+        if self.panic_detail_pending && !line.trim().is_empty() {
+            self.panic_detail_pending = false;
+            self.summary.push(' ');
+            self.summary.push_str(line.trim());
+        } else if line.starts_with("[STWrite]") {
+            self.observe(line);
+        } else if self.summary.is_empty() && line.contains("panicked at ") {
+            self.summary = line.to_owned();
+            self.panic_detail_pending = line.trim_end().ends_with(':');
+        } else if self.summary.is_empty() {
+            // Later launcher summaries can contain "error" too. Preserve
+            // the first actual RVC failure, not its generic shutdown message.
+            self.observe(line);
+        }
+    }
+
     fn observe(&mut self, line: &str) {
         if line.starts_with("[STWrite]") {
             self.file_error = Some(line.to_owned());
@@ -860,9 +1053,11 @@ impl Training {
         let _ = fs::create_dir_all(root.join("models/own"));
         let training = Self {
             downloader: Downloader::with_runtimes(root.clone(), tools_root(data_root)),
+            generation_models: data_root.join("models").join(crate::model_manager::ENGINE_ID),
             root,
             engine: engine.to_string(),
             active: RwLock::new(None),
+            card_released: tokio::sync::Notify::new(),
             edits: std::sync::Mutex::new(()),
             ended: std::sync::OnceLock::new(),
             step_stages: std::sync::Mutex::new(yue_train::StepStages::default()),
@@ -883,14 +1078,31 @@ impl Training {
 
     /// The trainer: where `YUE_TRAIN_BIN` points in a developer build, else
     /// the one the pack unpacked.
-    pub fn trainer(&self) -> PathBuf {
+    fn trainer(&self, asset: &Asset) -> PathBuf {
         std::env::var_os("YUE_TRAIN_BIN")
             .map(PathBuf::from)
-            .unwrap_or_else(|| self.downloader.runtime_dir(trainer_folder()).join(&trainer_source().shipped_as))
+            .unwrap_or_else(|| self.downloader.picked_into(asset).join(asset.marker))
     }
 
     fn previous_trainer(&self) -> PathBuf {
         self.downloader.picked_into(&PREVIOUS_TRAINER).join(PREVIOUS_TRAINER.marker)
+    }
+
+    fn retained_trainer(&self) -> PathBuf {
+        let asset = &selected_version(true)[0];
+        self.downloader.picked_into(asset).join(asset.marker)
+    }
+
+    fn trainer_backend_for(&self, trainer: &Path) -> Option<&'static Asset> {
+        if trainer == self.previous_trainer() {
+            Some(&PREVIOUS_CUDA12_BACKEND)
+        } else if trainer == self.retained_trainer() {
+            Some(trainer_backend(true))
+        } else if trainer == self.downloader.runtime_dir(trainer_folder()).join(&trainer_source().shipped_as) {
+            Some(cuda12_backend())
+        } else {
+            None
+        }
     }
 
     /// The built-in trainer is the default for existing runs and recipes.
@@ -899,6 +1111,8 @@ impl Training {
             format!("local-{}", crate::install_record::sha256_of(trainer)?)
         } else if trainer == self.previous_trainer() {
             PREVIOUS_BUILTIN_VERSION.into()
+        } else if trainer == self.retained_trainer() {
+            retained_source().commit.clone()
         } else {
             trainer_source().commit.clone()
         };
@@ -917,23 +1131,45 @@ impl Training {
         {
             bail!("This checkpoint needs its original YuE2 training base and optimizer format.");
         }
-        let choice = saved.map(|saved| saved.id.as_str()).or(id).unwrap_or(BUILTIN_TRAINER);
-        let (trainer, identity) = if choice == BUILTIN_TRAINER {
-            self.select_builtin_trainer(saved, continuing)?
+        let requested = saved.map(|identity| identity.id.as_str()).or(id);
+        if is_catalogue_trainer(requested) {
+            let schema = recipe_schema::catalogue().into_iter().find(|schema| Some(schema.trainer_id.as_str()) == requested)
+                .context("The signed trainer generation is not available in the component catalogue.")?;
+            let (asset, digest) = recipe_schema::package(&schema)?;
+            let identity = catalogue_identity(&schema, digest);
+            anyhow::ensure!(saved.is_none_or(|saved| identity.can_resume(saved)),
+                "The original signed trainer generation is required to continue this checkpoint.");
+            anyhow::ensure!(self.downloader.is_selected_verified(asset), "Install the selected signed trainer first.");
+            anyhow::ensure!(self.shared_weights_ready(), "the YuE2 shared training weights are not downloaded yet");
+            return Ok((self.downloader.picked_into(asset.asset).join(asset.asset.marker), identity));
+        }
+        // The selector id is not the checkpoint identity. Runs from 5.5
+        // recorded the same built-in id with a different pinned version.
+        let legacy_resume = continuing && saved.is_none() && id.is_none()
+            && trainer_source().commit != retained_source().commit;
+        let retained = match saved {
+            Some(old) => {
+                anyhow::ensure!(old.id == BUILTIN_TRAINER && old.generation.is_none(),
+                    "Install the original trainer generation before continuing this checkpoint.");
+                old.version == retained_source().commit || old.version == PREVIOUS_BUILTIN_VERSION
+            }
+            None if legacy_resume => retained_choice(Some(RETAINED_TRAINER))
+                .context("This run has no trainer identity; use the verified YuE2 5.5 trainer to continue it.")?,
+            None => retained_choice(id)?,
+        };
+        let selected = self.select_builtin_trainer(saved, continuing, retained);
+        let (trainer, identity) = if legacy_resume {
+            selected.context("This run has no trainer identity; install the retained YuE2 5.5 trainer to continue it.")?
         } else {
-            let data_root = self.root.parent().context("Studio data folder")?;
-            let generation = saved.and_then(|saved| saved.generation.as_deref());
-            let worker = crate::engine_catalogue::install::resolve_trainer(data_root, choice, generation).await?;
-            (
-                worker.executable,
-                TrainerIdentity {
-                    id: choice.into(), version: worker.version, generation: Some(worker.generation),
-                    optimizer_format: YUE2_STATE_FORMAT.into(), weights_revision: yue_train::WEIGHTS_REVISION.into(),
-                },
-            )
+            selected?
         };
         if let Some(saved) = saved && !identity.can_resume(saved) {
             bail!("Install the original trainer generation before continuing this checkpoint.");
+        }
+        if cfg!(windows) && crate::trainer_cuda_build() == Some(crate::hardware::CudaBuild::Cuda12)
+            && let Some(backend) = self.trainer_backend_for(&trainer)
+            && !self.downloader.is_verified_install(backend) {
+            bail!("Install the HOT-Step CUDA 12 backend for this trainer from the training pack");
         }
         if !self.shared_weights_ready() {
             bail!("the YuE2 shared training weights are not downloaded yet");
@@ -941,15 +1177,20 @@ impl Training {
         Ok((trainer, identity))
     }
 
-    fn select_builtin_trainer(&self, saved: Option<&TrainerIdentity>, continuing: bool) -> Result<(PathBuf, TrainerIdentity)> {
-        let program = self.trainer();
-        if self.installed(&pack()[0]) {
+    fn select_builtin_trainer(&self, saved: Option<&TrainerIdentity>, continuing: bool, retained: bool) -> Result<(PathBuf, TrainerIdentity)> {
+        let asset = &selected_version(retained)[0];
+        let program = self.trainer(asset);
+        let installed = if retained && continuing && saved.is_none() {
+            self.downloader.is_verified_install(asset)
+        } else {
+            self.installed(asset)
+        };
+        if installed {
             let identity = self.builtin_identity(&program)?;
             return Ok((program, identity));
         }
-        if continuing
+        if cfg!(windows) && continuing
             && std::env::var_os("YUE_TRAIN_BIN").is_none()
-            && trainer_source().commit == CURRENT_BUILTIN_VERSION
             && saved.is_none_or(|identity| identity.version == PREVIOUS_BUILTIN_VERSION && identity.generation.is_none())
             && self.downloader.is_verified_install(&PREVIOUS_TRAINER)
         {
@@ -957,7 +1198,15 @@ impl Training {
             let identity = self.builtin_identity(&previous)?;
             return Ok((previous, identity));
         }
+        if cfg!(target_os = "linux") {
+            crate::downloads::validate_download(asset)?;
+        }
         bail!("the trainer is not installed: {} has no completed installation", program.display());
+    }
+
+    pub(super) fn with_generation_models(mut self, root: PathBuf) -> Self {
+        self.generation_models = root;
+        self
     }
 
     pub(super) fn training_base_asset(id: &str) -> Result<&'static Asset> {
@@ -965,7 +1214,7 @@ impl Training {
             return pack().iter().find(|asset| asset.id == yue_train::TRAINING_FILES[0].id)
                 .context("stock training base");
         }
-        ALTERNATE_BASES.iter().find(|(asset, _)| asset.id == id).map(|(asset, _)| asset)
+        alternate_bases().find(|asset| asset.id == id)
             .with_context(|| format!("Unknown YuE2 training base: {id}"))
     }
 
@@ -975,6 +1224,13 @@ impl Training {
 
     pub(super) fn own_bases_directory(&self) -> PathBuf {
         self.models_dir().join("own")
+    }
+
+    /// The folder of the person's own training bases, made first when it is not there yet.
+    pub(super) fn ensure_own_bases_directory(&self) -> Result<PathBuf> {
+        let folder = self.own_bases_directory();
+        fs::create_dir_all(&folder).with_context(|| format!("create {}", folder.display()))?;
+        Ok(folder)
     }
 
     fn own_base_file(&self, id: &str) -> Result<PathBuf> {
@@ -989,41 +1245,52 @@ impl Training {
     }
 
     pub(super) fn base_choices(&self) -> Vec<serde_json::Value> {
-        let mut choices: Vec<_> = std::iter::once(STOCK_BASE).chain(ALTERNATE_BASES.iter().map(|(asset, _)| asset.id))
+        let mut choices: Vec<_> = std::iter::once(STOCK_BASE).chain(alternate_bases().map(|asset| asset.id))
             .filter_map(|id| Self::training_base_asset(id).ok().map(|asset| (id, asset)))
             .map(|(id, asset)| serde_json::json!({
                 "id": id, "label": asset.label, "bytes": asset.bytes,
                 "installed": self.installed(asset), "note": asset.note,
+                "requires_native_bases": ftw_model(id).is_some(),
             }))
             .collect();
+        choices.extend(self.installed_gguf_choices());
         let mut own: Vec<_> = fs::read_dir(self.own_bases_directory()).into_iter().flatten().flatten()
             .filter_map(|entry| {
                 let name = entry.file_name().into_string().ok()?;
                 let id = format!("{OWN_BASE_PREFIX}{name}");
                 let file = self.own_base_file(&id).ok()?;
                 let bytes = file.metadata().ok()?.len();
-                Some((name, id, bytes))
+                let depth = native_bases::custom_file_depth(&file).ok()?;
+                Some((name, id, bytes, depth))
             }).collect();
         own.sort_unstable();
-        choices.extend(own.into_iter().map(|(label, id, bytes)| serde_json::json!({
+        choices.extend(own.into_iter().map(|(label, id, bytes, depth)| serde_json::json!({
             "id": id, "label": label, "bytes": bytes, "installed": true, "note": "",
+            "requires_native_bases": depth != 28,
         })));
         choices
     }
 
     pub(super) fn validate_base_install(&self, id: &str) -> Result<()> {
-        if Self::own_base_id(id) {
-            self.own_base_file(id)?;
-        } else {
-            Self::training_base_asset(id)?;
-        }
-        Ok(())
+        self.installed_base_needs_native(id).map(|_| ())
     }
 
-    pub(super) async fn install_base(&self, id: &str) -> Result<()> {
+    fn installed_base_needs_native(&self, id: &str) -> Result<bool> {
+        if Self::own_base_id(id) {
+            Ok(native_bases::custom_file_depth(&self.own_base_file(id)?)? != 28)
+        } else if id.starts_with(native_bases::PREFIX) {
+            self.installed_gguf(id)?;
+            Ok(true)
+        } else {
+            Self::training_base_asset(id)?;
+            Ok(ftw_model(id).is_some())
+        }
+    }
+
+    pub(super) async fn install_base(&self, id: &str, retained: bool) -> Result<()> {
         self.validate_base_install(id)?;
         let asset = Self::training_base_asset(id).ok();
-        let missing: Vec<_> = pack().iter().filter(|file| file.id != yue_train::TRAINING_FILES[0].id)
+        let missing: Vec<_> = selected_version(retained).iter().filter(|file| file.id != yue_train::TRAINING_FILES[0].id)
             .chain(asset)
             .filter(|file| !self.installed(file))
             .collect();
@@ -1033,23 +1300,50 @@ impl Training {
         Ok(())
     }
 
+    pub(super) async fn install_catalogue_trainer(&self, base_id: &str, trainer_id: &str) -> Result<bool> {
+        let schema = recipe_schema::catalogue().into_iter().find(|schema| schema.trainer_id == trainer_id)
+            .context("The signed trainer generation is not available in the component catalogue.")?;
+        let (trainer, _) = recipe_schema::package(&schema)?;
+        if self.installed_base_needs_native(base_id)?
+            && !schema.runtime.as_ref().is_some_and(|runtime| runtime.supports_native_bases)
+        {
+            bail!("Choose a YuE2 trainer with native GGUF and variable-depth support for this base.");
+        }
+        let files = pack().iter()
+            .filter(|asset| asset.id != "music-train" && asset.id != yue_train::TRAINING_FILES[0].id)
+            .chain(Self::training_base_asset(base_id).ok())
+            .filter(|file| !self.installed(file))
+            .map(crate::downloads::DownloadAsset::select)
+            .chain(std::iter::once(trainer)).collect();
+        self.downloader.start_verified_selected(BASE_SCOPE, files).await
+    }
+
     async fn resolve_training_base(
         &self,
         requested: Option<&str>,
         saved: Option<&TrainingBaseIdentity>,
         companion: &Path,
         tokenizer: Option<&Path>,
+        trainer: &TrainerIdentity,
     ) -> Result<(PathBuf, TrainingBaseIdentity)> {
         let id = saved.map(|value| value.id.as_str()).or(requested).unwrap_or(STOCK_BASE);
         let custom = Self::own_base_id(id);
-        let (checkpoint, label, expected) = if custom {
+        let gguf = id.starts_with(native_bases::PREFIX);
+        if (gguf || ftw_model(id).is_some()) && !trainer.supports_native_bases() {
+            bail!("Choose a YuE2 trainer with native GGUF and variable-depth support for this base.");
+        }
+        let mut with_companion = ftw_model(id).is_none();
+        let mut custom_depth = None;
+        let (checkpoint, label, expected) = if gguf {
+            let (file, base) = self.installed_gguf(id)?;
+            with_companion = base.community.is_none();
+            (file, base.file, Some(base.sha256))
+        } else if custom {
             let file = self.own_base_file(id)?;
-            let header = crate::adapters::local_header(&file).context("read the custom ConvRot header")?;
-            let meta = header.get("__metadata__");
-            anyhow::ensure!(meta.and_then(|value| value.get("yue2_format")).and_then(serde_json::Value::as_str) == Some("1")
-                && meta.and_then(|value| value.get("quantization")).and_then(serde_json::Value::as_str) == Some("convrot_int8")
-                && header.contains_key("model.diffusion_model.llm2vae.weight_scale"),
-                "the custom training base must be a YuE2 INT8 ConvRot Safetensors");
+            let depth = native_bases::custom_file_depth(&file)?;
+            anyhow::ensure!(depth == 28 || trainer.supports_native_bases(), "Select a variable-depth trainer for the {depth}-layer YuE2 base.");
+            with_companion = depth == 28;
+            custom_depth = Some(depth);
             (file, id, None)
         } else {
             let asset = Self::training_base_asset(id)?;
@@ -1059,12 +1353,12 @@ impl Training {
             let expected = if id == STOCK_BASE {
                 Some("96fe199377309001ed8cd26a944baeee8cc31a20ba7c36d1d3c0a7e1f4149db6")
             } else {
-                base_asset_sha(asset.url)
+                crate::pin_sha::sha256(asset.url)
             };
             (self.root.join(asset.relative_path), asset.label, expected)
         };
         let source = checkpoint.clone();
-        let decoder = companion.to_owned();
+        let decoder = with_companion.then(|| companion.to_owned());
         let active_own = if custom && saved.is_none() {
             Some(tokenizer.context("select the paired custom YuE2 generation GGUF")?.to_owned())
         } else {
@@ -1073,12 +1367,15 @@ impl Training {
         let (checkpoint_sha256, companion_sha256, active_own_sha) = tokio::task::spawn_blocking(move || {
             Ok::<_, anyhow::Error>((
                 crate::install_record::sha256_of(&source).context("hash the training checkpoint")?,
-                generation_model_sha(&decoder).context("hash the decoder companion")?,
+                decoder.as_deref().map(generation_model_sha).transpose().context("hash the decoder companion")?.unwrap_or_default(),
                 active_own.as_deref().map(generation_model_sha).transpose()?,
             ))
         }).await??;
         if expected.is_some_and(|expected| expected != checkpoint_sha256) {
             bail!("The YuE2 training base `{label}` differs from its published SHA-256.");
+        }
+        if let (Some(depth), Some(sha)) = (custom_depth, active_own_sha.as_deref()) {
+            native_bases::check_custom_pair(depth, sha)?;
         }
         let own_backbone_sha256 = saved.and_then(|original| original.own_backbone_sha256.clone()).or(active_own_sha);
         let identity = TrainingBaseIdentity { id: id.into(), checkpoint_sha256, companion_sha256, own_backbone_sha256 };
@@ -1120,8 +1417,7 @@ impl Training {
     /// The listening pack this machine downloads and runs: every file but the MOSS-Music build its card does not take
     /// (`listen::hearing`).
     fn listen_files(&self) -> impl Iterator<Item = &'static Asset> {
-        let hearing = crate::listen::hearing(&crate::hardware::hardware(), false);
-        listen_pack().iter().filter(move |asset| !asset.id.starts_with("moss-lm") || asset.relative_path.ends_with(hearing.lm))
+        listen_files_for(crate::listen::hearing(&crate::hardware::hardware(), false))
     }
 
     /// The listening pack's files with whether each is on disk.
@@ -1133,6 +1429,29 @@ impl Training {
 
     pub fn listen_ready(&self) -> bool {
         self.listen_files().all(|asset| self.listen_installed(asset))
+    }
+
+    /// A machine may have Q8 installed for training but not Q4 for quick
+    /// interactive descriptions. Keep the optional model independent of the
+    /// training pack's existing completeness requirements.
+    pub fn caption_model_installed(&self, name: &str) -> bool {
+        listen_pack()
+            .iter()
+            .find(|asset| asset.relative_path.ends_with(name) && asset.id.starts_with("moss-lm"))
+            .is_some_and(|asset| self.listen_installed(asset))
+    }
+
+    pub fn listening_support_ready(&self) -> bool {
+        self.listen_files()
+            .filter(|asset| !asset.id.starts_with("moss-lm"))
+            .all(|asset| self.listen_installed(asset))
+    }
+
+    pub async fn install_fast_caption_model(&self) -> Result<()> {
+        let asset = listen_pack().iter().find(|asset| asset.id == "moss-lm-q4")
+            .context("fast MOSS-Music model not found in the listening pack")?;
+        if self.listen_installed(asset) { return Ok(()); }
+        self.downloader.install_all(LISTEN_SCOPE, &[asset]).await
     }
 
     pub async fn install_listen(&self) -> Result<()> {
@@ -1187,14 +1506,14 @@ impl Training {
 
     fn installed(&self, asset: &Asset) -> bool {
         if asset.id == "music-train" && std::env::var_os("YUE_TRAIN_BIN").is_some() {
-            return self.trainer().is_file();
+            return self.trainer(asset).is_file();
         }
         self.downloader.is_installed(asset)
     }
 
     /// The pack's files with whether each is on disk.
     pub fn pack_status(&self) -> Vec<serde_json::Value> {
-        pack()
+        selected_pack()
             .iter()
             .map(|asset| serde_json::json!({ "id": asset.id, "label": asset.label, "bytes": asset.bytes, "installed": self.installed(asset) }))
             .collect()
@@ -1210,27 +1529,64 @@ impl Training {
     }
 
     pub(super) async fn trainer_choices(&self) -> Vec<serde_json::Value> {
-        let bundle = &pack()[0];
-        let mut choices = vec![serde_json::json!({
-            "id": BUILTIN_TRAINER,
-            "label": bundle.label,
-            "version": trainer_source().commit,
-            "installed": self.installed(bundle),
-            "bytes": bundle.bytes,
-        })];
-        if let Some(data_root) = self.root.parent() {
-            choices.extend(crate::engine_catalogue::install::trainer_choices(data_root).await
-                .into_iter().filter(|choice| choice["id"] != BUILTIN_TRAINER));
-        }
+        let cuda12 = cfg!(windows) && crate::trainer_cuda_build() == Some(crate::hardware::CudaBuild::Cuda12);
+        let schemas = recipe_schema::catalogue();
+        let mut choices: Vec<_> = [BUILTIN_TRAINER, RETAINED_TRAINER].into_iter().filter_map(|id| {
+            let retained = retained_choice(Some(id)).ok()?;
+            let bundle = &selected_version(retained)[0];
+            let version = if retained { retained_source() } else { trainer_source() };
+            let mut row = serde_json::json!({
+                "id": id,
+                "label": if retained { format!("{} · 5.5", bundle.label) } else { bundle.label.to_owned() },
+                "version": version.commit,
+                "supports_native_bases": !retained && native_bases_available() && std::env::var_os("YUE_TRAIN_BIN").is_none(),
+                "installed": self.installed(bundle) && (!cuda12 || self.downloader.is_verified_install(trainer_backend(retained))),
+                "bytes": bundle.bytes,
+            });
+            if std::env::var_os("YUE_TRAIN_BIN").is_none()
+                && let Some(schema) = schemas.iter().find(|schema| schema.trainer_id == id && schema.trainer_version == version.commit)
+            {
+                schema.describe(&mut row);
+            }
+            Some(row)
+        }).collect();
+        choices.extend(schemas.iter().filter_map(|schema| {
+            let runtime = schema.runtime.as_ref()?;
+            let (asset, _) = recipe_schema::package(schema).ok()?;
+            let mut row = serde_json::json!({
+                "id": schema.trainer_id, "label": asset.asset.label, "version": schema.trainer_version,
+                "supports_native_bases": runtime.supports_native_bases,
+                "installed": self.downloader.is_selected_verified(asset), "bytes": asset.asset.bytes,
+            });
+            schema.describe(&mut row);
+            Some(row)
+        }));
         choices
     }
 
     pub fn pack_ready(&self) -> bool {
-        pack().iter().all(|asset| self.installed(asset))
+        selected_pack().iter().all(|asset| self.installed(asset))
+    }
+
+    pub(super) fn validate_pack_install(&self) -> Result<()> {
+        self.validate_version_install(false, STOCK_BASE)
+    }
+
+    pub(super) fn validate_version_install(&self, retained: bool, base: &str) -> Result<()> {
+        if (retained || !native_bases_available()) && (ftw_model(base).is_some() || base.starts_with(native_bases::PREFIX)
+            || (Self::own_base_id(base) && self.installed_base_needs_native(base)?))
+        {
+            bail!("Choose a YuE2 trainer with native GGUF and variable-depth support for this base.");
+        }
+        let trainer = &selected_version(retained)[0];
+        if cfg!(target_os = "linux") && !self.installed(trainer) {
+            crate::downloads::validate_download(trainer)?;
+        }
+        Ok(())
     }
 
     pub async fn install_pack(&self) -> Result<()> {
-        let missing: Vec<&'static Asset> = pack().iter().filter(|asset| !self.installed(asset)).collect();
+        let missing: Vec<&'static Asset> = selected_pack().iter().filter(|asset| !self.installed(asset)).collect();
         if !missing.is_empty() {
             self.downloader.install_all(SCOPE, &missing).await?;
         }
@@ -1241,10 +1597,10 @@ impl Training {
     /// Retire older tools once the upgrade is complete, keeping the compatible
     /// predecessor available for continuations that started during the upgrade.
     fn remove_older_trainers(&self) {
-        let Some(runtime) = pack().iter().find(|asset| asset.id == "music-train") else { return };
-        let managed = self.downloader.runtime_dir(trainer_folder()).join(runtime.marker);
+        let runtime = &selected_pack()[0];
+        let managed = self.downloader.picked_into(runtime).join(runtime.marker);
         if managed.is_file() && self.downloader.is_installed(runtime) {
-            let retained = PREVIOUS_TRAINER.unzip_into.filter(|_| trainer_source().commit == CURRENT_BUILTIN_VERSION);
+            let retained = PREVIOUS_TRAINER.unzip_into.filter(|_| cfg!(windows));
             remove_older_tool_folders(&self.downloader, trainer_folder(), retained, "music-train");
         }
     }
@@ -1620,6 +1976,18 @@ impl Training {
         self.active.read().await.as_ref().map(|active| active.run_id.clone())
     }
 
+    /// Only automatic recovery waits. Interactive submissions report a busy card.
+    pub(crate) async fn wait_for_card(&self) {
+        loop {
+            // Register before checking: settle can finish between the check and await.
+            let released = self.card_released.notified();
+            if self.active.read().await.is_none() {
+                return;
+            }
+            released.await;
+        }
+    }
+
     /// The part of a step the training stage is working on now.
     pub fn step_stage(&self) -> Option<yue_train::StepStageNow> {
         self.step_stages.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).now(unix_millis())
@@ -1655,13 +2023,15 @@ impl Training {
         separator: Option<Arc<dyn VocalSeparator>>,
         dataset_id: &str,
         name: &str,
-        recipe: Recipe,
+        mut recipe: Recipe,
         trainer_id: Option<&str>,
         base_id: Option<&str>,
         card: CardHooks,
     ) -> Result<Run> {
         let (trainer, trainer_identity) = self.select_trainer(trainer_id, None, false).await?;
-        let (checkpoint, training_base) = self.resolve_training_base(base_id, None, &companion, Some(&tokenizer)).await?;
+        resolve_recipe_extension(&mut recipe, &trainer_identity, false)?;
+        check_catalogue_trainer_abi(&trainer, libraries.as_deref(), &trainer_identity).await?;
+        let (checkpoint, training_base) = self.resolve_training_base(base_id, None, &companion, Some(&tokenizer), &trainer_identity).await?;
         let dataset = self.dataset(dataset_id)?;
         if dataset.items.is_empty() {
             bail!("the dataset has no songs yet");
@@ -1671,7 +2041,7 @@ impl Training {
             bail!("these songs have no lyrics: {}; prepare the dataset, write them, or mark the songs instrumental", unsung.join(", "));
         }
         // by epochs, the run's steps follow from the songs it has
-        let recipe = recipe.for_songs(dataset.items.len());
+        recipe.base = recipe.base.for_songs(dataset.items.len());
         if let Err(problem) = recipe.check() {
             bail!("{problem}");
         }
@@ -1689,13 +2059,13 @@ impl Training {
         let inputs = yue_train::TrainingInputs {
             audio,
             models: self.models_dir(),
+            tokenizer: if training_base.id.starts_with(native_bases::PREFIX) { checkpoint.clone() } else { tokenizer },
             checkpoint,
-            tokenizer,
-            companion,
+            companion: if training_base.needs_companion() { companion } else { PathBuf::new() },
             run: run_dir.clone(),
             vocals: self.vocals_dir(&dataset.id)?,
             trigger: dataset.trigger.clone(),
-            recipe: recipe.clone(),
+            recipe: recipe.base.clone(),
         };
         let stages = yue_train::training_stages(&inputs);
         let run = Run {
@@ -1720,8 +2090,11 @@ impl Training {
             output_adapter: None,
             hotstep_sa3_settings: None,
             hotstep_heartmula_settings: None,
+            flash_settings: None,
             rvc_burn_settings: None,
             rvc_voice_id: None,
+            install_error: None,
+            code: None,
         };
         self.save_run(&run)?;
         let cancel = Arc::new(tokio::sync::Notify::new());
@@ -1735,7 +2108,7 @@ impl Training {
                 Ok(true) => training.work(&trainer, libraries.as_deref(), &run_dir, &run_id, stages, cancel).await,
                 other => other,
             };
-            training.settle(&run_id, outcome, (card.give_back)()).await;
+            training.settle(&run_id, outcome, (card.give_back)(), None).await;
         });
         Ok(run)
     }
@@ -1779,7 +2152,7 @@ impl Training {
             dataset_name: dataset.name.clone(),
             name: if name.trim().is_empty() { dataset.name.clone() } else { name.trim().into() },
             trigger: String::new(),
-            recipe: Recipe {
+            recipe: yue_train::Recipe {
                 preset: if heart { "hotstep-heartmula" } else { "hotstep-sa3" }.into(),
                 stop: "steps".into(),
                 steps: settings.steps,
@@ -1788,8 +2161,8 @@ impl Training {
                 learning_rate: settings.learning_rate,
                 seed: settings.seed,
                 lyric_timing: false,
-                ..Recipe::default()
-            },
+                ..yue_train::Recipe::default()
+            }.into(),
             trainer: None,
             training_base: None,
             status: RunStatus::Running,
@@ -1804,8 +2177,11 @@ impl Training {
             output_adapter: None,
             hotstep_sa3_settings: (!heart).then(|| settings.clone()),
             hotstep_heartmula_settings: heart.then_some(settings),
+            flash_settings: None,
             rvc_burn_settings: None,
             rvc_voice_id: None,
+            install_error: None,
+            code: None,
         };
         self.save_run(&run)?;
         let cancel = Arc::new(tokio::sync::Notify::new());
@@ -1841,7 +2217,7 @@ impl Training {
                 training.save_run(&finished)?;
                 Ok(true)
             }.await;
-            training.settle(&run_id, outcome, (card.give_back)()).await;
+            training.settle(&run_id, outcome, (card.give_back)(), None).await;
         });
         Ok(run)
     }
@@ -1853,10 +2229,51 @@ impl Training {
         dataset_id: &str,
         name: &str,
         settings: crate::rvc_burn::Settings,
+        voices_root: PathBuf,
         card: CardHooks,
-    ) -> Result<Run> {
-        let dataset = self.dataset(dataset_id)?;
-        let audio = self.dataset_dir(dataset_id)?.join("audio");
+    ) -> Result<Run, rvc_burn::Failure> {
+        let mut active = self.active.write().await;
+        if let Some(active) = active.as_ref() {
+            return Err(self.rvc_burn_already_running(&active.run_id));
+        }
+        let dataset = self.dataset(dataset_id).map_err(training_failed)?;
+        if !dataset.items.iter().any(|item| !item.instrumental) {
+            return Err(crate::coded_error(
+                crate::StatusCode::CONFLICT,
+                "training_no_items",
+                "Add at least one isolated voice recording to the dataset.",
+            ));
+        }
+        let (run, run_dir, stage, inputs) = self.prepare_rvc_burn(&runtime, dataset, name, settings)
+            .map_err(training_failed)?;
+        let run_id = run.id.clone();
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        *active = Some(Active { run_id: run_id.clone(), cancel: cancel.clone() });
+        drop(active);
+        let training = self.clone();
+        tokio::spawn(async move {
+            (card.take)().await;
+            let outcome = training.work(&runtime.exe, None, &run_dir, &run_id, vec![stage], cancel).await
+                .and_then(|done| {
+                    if done && !run_dir.join(rvc_burn::CHECKPOINT).is_file() {
+                        bail!("RVC Burn completed without exporting a voice.");
+                    }
+                    Ok(done)
+                });
+            drop(inputs);
+            training.settle(&run_id, outcome, (card.give_back)(), Some(voices_root)).await;
+        });
+        Ok(run)
+    }
+
+    fn prepare_rvc_burn(
+        &self,
+        runtime: &rvc_burn::Runtime,
+        dataset: Dataset,
+        name: &str,
+        settings: rvc_burn::Settings,
+    ) -> Result<(Run, PathBuf, yue_train::TrainingStage, tempfile::TempDir)> {
+        let audio = self.dataset_dir(&dataset.id)?.join("audio");
         let clips = dataset.items.iter().filter(|item| !item.instrumental).map(|item| {
             let name = Path::new(&item.file);
             if name.components().count() != 1 || !matches!(name.components().next(), Some(std::path::Component::Normal(_))) {
@@ -1866,9 +2283,6 @@ impl Training {
             if !path.is_file() { bail!("Recording does not exist: {}", item.title); }
             Ok(path)
         }).collect::<Result<Vec<_>>>()?;
-        if clips.is_empty() { bail!("Add at least one isolated voice recording to the dataset."); }
-        let mut active = self.active.write().await;
-        if active.is_some() { bail!("a training run is already going"); }
         let run_id = new_id();
         let run_dir = self.run_dir(&run_id)?;
         std::fs::create_dir_all(run_dir.join("rvc-output"))?;
@@ -1889,39 +2303,35 @@ impl Training {
             dataset_id: dataset.id, dataset_name: dataset.name.clone(),
             name: if name.trim().is_empty() { dataset.name } else { name.trim().to_owned() },
             trigger: String::new(),
-            recipe: Recipe { preset:"rvc-burn".into(), stop:"epochs".into(), epochs:settings.epochs,
-                grad_accum:settings.batch_size, learning_rate:settings.learning_rate, steps:0, ..Recipe::default() },
+            recipe: yue_train::Recipe { preset:"rvc-burn".into(), stop:"epochs".into(), epochs:settings.epochs,
+                grad_accum:settings.batch_size, learning_rate:settings.learning_rate, steps:0, ..yue_train::Recipe::default() }.into(),
             trainer: None,
             training_base: None,
             status: RunStatus::Running, stage:Some(stage.id.into()), stages:vec![stage.id.into()],
             steps:vec![], error:None, created_at:now(), finished_at:None,
             installed:vec![], continuations:vec![], output_adapter:None, hotstep_sa3_settings:None,
-            hotstep_heartmula_settings:None, rvc_burn_settings:Some(settings), rvc_voice_id:None,
+            hotstep_heartmula_settings:None, flash_settings:None, rvc_burn_settings:Some(settings), rvc_voice_id:None,
+            install_error: None, code: None,
         };
         self.save_run(&run)?;
-        let cancel = Arc::new(tokio::sync::Notify::new());
-        *active = Some(Active { run_id:run_id.clone(), cancel:cancel.clone() });
-        drop(active);
-        let training = self.clone();
-        tokio::spawn(async move {
-            (card.take)().await;
-            let outcome = training.work(&runtime.exe, None, &run_dir, &run_id, vec![stage], cancel).await
-                .and_then(|done| {
-                    if done && !run_dir.join(crate::rvc_burn::CHECKPOINT).is_file() {
-                        bail!("RVC Burn completed without exporting a voice.");
-                    }
-                    Ok(done)
-                });
-            drop(inputs);
-            training.settle(&run_id, outcome, (card.give_back)()).await;
-        });
-        Ok(run)
+        Ok((run, run_dir, stage, inputs))
+    }
+
+    pub(super) fn rvc_burn_already_running(&self, id: &str) -> rvc_burn::Failure {
+        match self.run(id) {
+            Ok(run) => crate::coded_error(
+                crate::StatusCode::CONFLICT,
+                "training_already_running",
+                format!("Уже идёт обучение «{}».", run.name),
+            ),
+            Err(error) => training_failed(error),
+        }
     }
 
     pub(super) fn rvc_burn_checkpoint(&self, id: &str) -> Result<PathBuf> {
         let run = self.run(id)?;
         let root = self.run_dir(id)?;
-        let path = if run.status == RunStatus::Done { root.join(crate::rvc_burn::CHECKPOINT) }
+        let path = if matches!(run.status, RunStatus::Done | RunStatus::Completed) { root.join(rvc_burn::CHECKPOINT) }
             else if let Some(saved) = crate::rvc_burn::best_snapshot(&root) { saved.join("voice.safetensors") }
             else { root.join("rvc-output/checkpoint/voice.best.safetensors") };
         if !path.is_file() { bail!("This RVC run has no saved voice."); }
@@ -1942,6 +2352,7 @@ impl Training {
         let _edit = self.edits.lock().unwrap_or_else(|error| error.into_inner());
         let mut run = self.run(id)?;
         run.rvc_voice_id = Some(voice.to_owned());
+        run.install_error = None;
         self.save_run(&run)
     }
 
@@ -1962,7 +2373,8 @@ impl Training {
     pub async fn continue_run(self: &Arc<Self>, libraries: Option<PathBuf>, companion: PathBuf, run_id: &str, steps: u32, card: CardHooks) -> Result<Run> {
         let saved = self.run(run_id)?;
         let (trainer, trainer_identity) = self.select_trainer(None, saved.trainer.as_ref(), true).await?;
-        let (checkpoint, training_base) = self.resolve_training_base(None, saved.training_base.as_ref(), &companion, None).await?;
+        check_catalogue_trainer_abi(&trainer, libraries.as_deref(), &trainer_identity).await?;
+        let (checkpoint, training_base) = self.resolve_training_base(None, saved.training_base.as_ref(), &companion, None, &trainer_identity).await?;
         let (from, state) = self.resume_point(run_id).map_err(|code| anyhow::anyhow!(refusal(code)))?;
         if steps <= from {
             bail!("set the steps above {from}, the checkpoint the run goes on from");
@@ -1975,11 +2387,13 @@ impl Training {
         let edit = self.edits.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut run = self.run(run_id)?;
         let mut recipe = run.recipe.clone();
+        resolve_recipe_extension(&mut recipe, &trainer_identity, true)?;
         recipe.steps = steps;
         recipe.target_kl = 0.0;
         recipe.stop = "kl".into();
         let output = run_dir.join(format!("output-{}", new_id()));
-        let stage = yue_train::continuation_stage(&checkpoint, &companion, &run_dir, &recipe, &output, &state);
+        let decoder = if training_base.needs_companion() { companion.as_path() } else { Path::new("") };
+        let stage = yue_train::continuation_stage(&checkpoint, decoder, &run_dir, &recipe, &output, &state);
         run.recipe = recipe;
         run.trainer = Some(trainer_identity);
         run.training_base = Some(training_base);
@@ -2002,16 +2416,34 @@ impl Training {
         tokio::spawn(async move {
             (card.take)().await;
             let outcome = training.work(&trainer, libraries.as_deref(), &run_dir, &run_id, vec![stage], cancel).await;
-            training.settle(&run_id, outcome, (card.give_back)()).await;
+            training.settle(&run_id, outcome, (card.give_back)(), None).await;
         });
         Ok(run)
     }
 
     /// Records how a run ended and lets the next one start.
-    async fn settle(&self, run_id: &str, outcome: Result<bool>, restore_engine: impl std::future::Future<Output = ()>) {
+    async fn settle(
+        &self,
+        run_id: &str,
+        outcome: Result<bool>,
+        restore_engine: impl std::future::Future<Output = ()>,
+        voices_root: Option<PathBuf>,
+    ) {
         // Restoring the engine can restart its process. Keep the card reserved
         // until then so a song submitted after training survives that restart.
         restore_engine.await;
+        let installation = match (&outcome, voices_root) {
+            (Ok(true), Some(root)) => Some(async {
+                let run = self.run(run_id).map_err(|error| format!("{error:#}"))?;
+                let checkpoint = self.run_dir(run_id).map_err(|error| format!("{error:#}"))?
+                    .join(rvc_burn::CHECKPOINT);
+                crate::rvc_voices::install_trained_burn(root, checkpoint, run.name)
+                    .await
+                    .map(|(_, voice)| voice.0.id)
+                    .map_err(|(_, error)| error.0.error)
+            }.await),
+            _ => None,
+        };
         if let Some(ended) = self.ended.get() {
             match &outcome {
                 Ok(true) => ended(Ok(()), false),
@@ -2025,19 +2457,36 @@ impl Training {
                 run.finished_at = Some(now());
                 match outcome {
                     Ok(true) => {
-                        run.status = RunStatus::Done;
                         run.stage = None;
+                        run.status = if let Some(installation) = installation {
+                            match installation {
+                                Ok(voice) => run.rvc_voice_id = Some(voice),
+                                Err(error) => run.install_error = Some(VoiceInstallError {
+                                    code: rvc_burn::INSTALL_FAILED.into(),
+                                    error,
+                                }),
+                            }
+                            RunStatus::Completed
+                        } else {
+                            RunStatus::Done
+                        };
                     }
                     Ok(false) => run.status = RunStatus::Cancelled,
                     Err(error) => {
                         run.status = RunStatus::Failed;
                         run.error = Some(format!("{error:#}"));
+                        if run.engine == rvc_burn::STAGE {
+                            run.code = Some("training_failed".into());
+                        }
                     }
                 }
-                let _ = self.save_run(&run);
+                if let Err(error) = self.save_run(&run) {
+                    crate::studio_log!("Could not save training result {run_id}: {error:#}");
+                }
             }
         }
         *self.active.write().await = None;
+        self.card_released.notify_waiters();
     }
 
     /// Separates the vocals still missing, one song at a time; the result is
@@ -2085,38 +2534,70 @@ impl Training {
         for stage in stages {
             #[cfg(windows)]
             let stage = joint_checkpoint_paths(stage)?;
-            let signed_trainer = {
+            let (trainer_identity, linux_package, extension) = {
                 let _edit = self.edits.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let mut run = self.run(run_id)?;
                 run.stage = Some(stage.id.to_string());
                 self.save_run(&run)?;
-                run.trainer.is_some_and(|trainer| trainer.generation.is_some())
+                let identity = run.trainer.as_ref();
+                (
+                    identity.filter(|identity| identity.generation.is_some()).cloned(),
+                    identity.filter(|_| cfg!(target_os = "linux")).and_then(TrainerIdentity::builtin_package),
+                    recipe_schema::stage_settings(&stage, identity, &run.recipe)?,
+                )
             };
             log.write_all(format!("==== {}\n", stage.id).as_bytes()).await?;
+            let gpu = crate::cached_engine_gpu().map_err(anyhow::Error::msg)?;
+            let card = gpu.require_cuda()?;
+            let signed_trainer = trainer_identity.is_some();
+            if let Some(identity) = &trainer_identity {
+                let schema = catalogue_schema_for(identity).context("The signed trainer generation is no longer available for this CUDA build.")?;
+                let (asset, digest) = recipe_schema::package(&schema)?;
+                anyhow::ensure!(trainer == self.downloader.picked_into(asset.asset).join(asset.asset.marker)
+                    && catalogue_identity(&schema, digest).can_resume(identity)
+                    && self.downloader.is_selected_verified(asset), "Reinstall the original signed trainer package before training.");
+            }
+            let managed_linux_trainer = linux_package.is_some();
+            if let Some(retained) = linux_package {
+                let build = gpu.cuda_build().context("the selected NVIDIA card has no compatible CUDA training package")?;
+                let asset = &versioned_pack(Some(build), retained)[0];
+                anyhow::ensure!(trainer == self.downloader.picked_into(asset).join(asset.marker),
+                    "the NVIDIA card now selected needs a different CUDA training package; download it before training");
+            }
+            // Resolve the backend against the installed trainer, even when the
+            // stage uses a companion executable from that same package.
+            let companion = (stage.id == flash::CORPUS).then(|| flash::corpus_program(trainer));
+            let program = companion.as_deref().unwrap_or(trainer);
             let cuda12_runtime = (cfg!(windows) && !signed_trainer
-                && (trainer == self.downloader.runtime_dir(trainer_folder()).join(&trainer_source().shipped_as)
-                    || trainer == self.previous_trainer())
-                && crate::trainer_cuda_build() == Some(crate::hardware::CudaBuild::Cuda12))
+                && self.trainer_backend_for(trainer).is_some()
+                && crate::trainer_build_for(card.build, Some(card.compute), cfg!(windows)) == Some(crate::hardware::CudaBuild::Cuda12))
                 .then(|| -> Result<_> {
-                    let asset = cuda12_backend();
-                    if !self.downloader.is_installed(asset) {
+                    let asset = self.trainer_backend_for(trainer).context("unknown CUDA 12 training package")?;
+                    if !self.downloader.is_verified_install(asset) {
                         bail!("Install the HOT-Step CUDA 12 backend from the training pack");
                     }
                     let directory = tempfile::Builder::new().prefix("cuda12-trainer-").tempdir_in(run_dir)?;
-                    let backend = self.downloader.runtime_dir(&trainer_source().cuda12_backend_tag).join(asset.marker);
-                    let executable = stage_cuda12_trainer(trainer, &backend, directory.path())?;
+                    let backend = self.downloader.picked_into(asset).join(asset.marker);
+                    let executable = stage_cuda12_trainer(program, &backend, directory.path())?;
                     Ok((directory, executable))
                 }).transpose()?;
-            let trainer = cuda12_runtime.as_ref().map_or(trainer, |(_, executable)| executable.as_path());
+            let trainer = cuda12_runtime.as_ref().map_or(program, |(_, executable)| executable.as_path());
             // A signed generation declares its dependencies and is verified again on resume.
             if !signed_trainer {
                 music_core::process::runtime_beside(trainer);
             }
             let mut command = tokio::process::Command::new(trainer);
-            if let Some(path) = music_core::process::own_libraries_first(trainer) {
+            command.env_remove(recipe_schema::ENV);
+            if let Some(extension) = extension {
+                command.env(recipe_schema::ENV, extension);
+            }
+            if !managed_linux_trainer && let Some(path) = music_core::process::own_libraries_first(trainer) {
                 command.env("LD_LIBRARY_PATH", path);
             }
             dub_core::proc::outside_appimage(command.as_std_mut());
+            if managed_linux_trainer {
+                command.env("LD_LIBRARY_PATH", trainer.parent().context("HOT-Step runtime folder")?);
+            }
             command
                 .args(&stage.args)
                 .current_dir(run_dir)
@@ -2133,7 +2614,7 @@ impl Training {
             }
             // The pack carries ggml's processor builds beside CUDA; without this
             // a card whose CUDA does not load would train on the processor.
-            command.env("GGML_BACKEND", "CUDA0");
+            training_gpu_command(command.as_std_mut(), card);
             if stage.id == crate::rvc_burn::STAGE {
                 let folder = trainer.parent().context("RVC Burn runtime folder")?.to_owned();
                 command.envs(crate::rvc_burn::Runtime::from_folder(folder).environment(run_dir));
@@ -2191,6 +2672,8 @@ impl Training {
                                 crate::hotstep_sa3_training::progress(&line)
                             } else if stage.id == crate::hotstep_sa3_training::HEART_STAGE {
                                 crate::hotstep_sa3_training::heart_progress(&line)
+                            } else if matches!(stage.id, flash::TRAIN | flash::DIT_TRAIN) {
+                                flash::progress(&line)
                             } else {
                                 yue_train::parse_training_step(&line).map(Into::into)
                             };
@@ -2206,6 +2689,8 @@ impl Training {
                                 self.step_stages.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).started(step, stage, unix_millis());
                             } else if yue_train::takes_f32_path(&line) {
                                 self.f32_path.store(true, std::sync::atomic::Ordering::Relaxed);
+                            } else if stage.id == crate::rvc_burn::STAGE {
+                                failure.observe_rvc(&line);
                             } else {
                                 failure.observe(&line);
                             }
@@ -2219,10 +2704,14 @@ impl Training {
                 }
             };
             if !status.success() {
+                let ort_cuda_unavailable = failure.ort_cuda_unavailable;
                 let mut last_error = failure.message();
                 if last_error.contains("GGML_BACKEND=CUDA0 not found") {
                     if matches!(stage.id, crate::hotstep_sa3_training::STAGE | crate::hotstep_sa3_training::HEART_STAGE | crate::hotstep_sa3_training::HEART_PREPARE) {
                         bail!("HOT-Step CUDA did not load; check the NVIDIA driver and the pinned CUDA 12 runtime.");
+                    }
+                    if cfg!(target_os = "linux") {
+                        bail!("{} stopped: the trainer's CUDA did not load; check the NVIDIA driver and the training package. Training does not run on the processor.", stage.id);
                     }
                     bail!("{} stopped: the trainer's CUDA did not load on the graphics card, and training does not run on the processor; it needs NVIDIA driver {} or newer", stage.id, crate::hardware::CUDA13_DRIVER);
                 }
@@ -2234,6 +2723,9 @@ impl Training {
                             last_error = if last_error.is_empty() { fault.to_string() } else { format!("{last_error} | {fault}") };
                         }
                     }
+                }
+                if last_error.is_empty() && ort_cuda_unavailable {
+                    last_error = "ONNX CUDA registration was unavailable; a CPU fallback is configured for feature extraction. No fatal reason was reported. Check run.log for the last completed step.".into();
                 }
                 bail!("{} stopped ({status}){}", stage.id, if last_error.is_empty() { String::new() } else { format!(": {last_error}") });
             }
@@ -2261,15 +2753,45 @@ impl Training {
         self.save_run(&run)
     }
 
-    pub async fn remove_run(&self, run_id: &str) -> Result<()> {
-        if self.active_run().await.as_deref() == Some(run_id) {
-            bail!("stop the run before removing it");
+    /// Keep a checkpoint and its run record together until a voice is copied and recorded.
+    pub(super) async fn hold_rvc_voice_install(&self) -> impl Drop + Send + '_ {
+        self.active.read().await
+    }
+
+    pub async fn remove_run(&self, run_id: &str, interrupted_rvc: bool) -> Result<()> {
+        let retired = {
+            // Starts and continuations take this write lock before publishing the active run.
+            // Take edits in the same order as continue_run, and do not re-read active here.
+            let active = self.active.write().await;
+            if active.as_ref().is_some_and(|active| active.run_id == run_id) {
+                bail!("stop the run before removing it");
+            }
+            let _edit = self.edits.lock().unwrap_or_else(|error| error.into_inner());
+            let dir = self.run_dir(run_id)?;
+            let manifest = dir.join("run.json");
+            if !manifest.is_file() {
+                bail!("no training run {run_id}");
+            }
+            if interrupted_rvc {
+                let run: Run = read_json(&manifest).with_context(|| format!("no training run {run_id}"))?;
+                anyhow::ensure!(
+                    run.id == run_id && run.engine == rvc_burn::STAGE
+                        && matches!(run.status, RunStatus::Cancelled | RunStatus::Interrupted),
+                    "only a cancelled or interrupted RVC training can be removed here"
+                );
+            }
+            // Move the entire run out of the history before cleaning up. A failed move
+            // leaves the original intact, and a restart never discovers the retired path.
+            let retired = tempfile::Builder::new().prefix(".removed-run-").tempdir_in(&self.root)?;
+            fs::rename(&dir, retired.path().join("run"))
+                .with_context(|| format!("could not remove training run {run_id}"))?;
+            retired
+        };
+        match tokio::task::spawn_blocking(move || retired.close()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => crate::studio_log!("Could not clean up training run {run_id}: {error:#}"),
+            Err(error) => crate::studio_log!("Training run cleanup stopped for {run_id}: {error:#}"),
         }
-        let dir = self.run_dir(run_id)?;
-        if !dir.join("run.json").is_file() {
-            bail!("no training run {run_id}");
-        }
-        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 }
@@ -2501,10 +3023,10 @@ mod tests {
         let fw = Training::training_base_asset(RUACH_FW_BASE).unwrap();
         assert_ne!(stock.relative_path, tw.relative_path);
         assert_ne!(tw.relative_path, fw.relative_path);
-        assert!(base_asset_sha(tw.url).is_some());
+        assert!(crate::pin_sha::sha256(tw.url).is_some());
         let identity = TrainingBaseIdentity {
             id: RUACH_TW_BASE.into(),
-            checkpoint_sha256: base_asset_sha(tw.url).unwrap().into(),
+            checkpoint_sha256: crate::pin_sha::sha256(tw.url).unwrap().into(),
             companion_sha256: "decoder".into(),
             own_backbone_sha256: None,
         };
@@ -2521,6 +3043,16 @@ mod tests {
         assert!(training.own_base_file("own:local.safetensors").is_ok());
         assert!(training.own_base_file("own:../local.safetensors").is_err());
         assert!(training.own_base_file("own:local.gguf").is_err());
+    }
+
+    #[test]
+    fn the_own_bases_folder_is_made_for_the_file_manager() {
+        let root = tempfile::tempdir().unwrap();
+        let training = Training::new(root.path(), "yue2");
+        fs::remove_dir_all(training.own_bases_directory()).ok();
+        let folder = training.ensure_own_bases_directory().unwrap();
+        assert!(folder.is_dir());
+        assert_eq!(folder, training.own_bases_directory());
     }
 
     #[test]
@@ -2581,12 +3113,20 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn upgrading_an_already_installed_trainer_preserves_training_inputs() {
         let data = tempfile::tempdir().unwrap();
         let training = Training::new(data.path(), "yue2");
-        let old = tools_root(data.path()).join("hotstep-tools-2ef93a1c");
-        std::fs::create_dir_all(&old).unwrap();
+        let obsolete = tools_root(data.path()).join("hotstep-tools-75923e70-xcr0");
+        std::fs::create_dir_all(&obsolete).unwrap();
+        let previous = training.previous_trainer();
+        std::fs::create_dir_all(previous.parent().unwrap()).unwrap();
+        std::fs::write(&previous, b"previous trainer").unwrap();
+        crate::install_record::write(
+            &training.downloader.record_of(&PREVIOUS_TRAINER), PREVIOUS_TRAINER.url,
+            crate::pin_sha::sha256(PREVIOUS_TRAINER.url).unwrap(), std::slice::from_ref(&previous), training.downloader.root(),
+        ).unwrap();
         let checkpoint = training.runs_dir().join("previous-run/checkpoints/step-42.safetensors");
         std::fs::create_dir_all(checkpoint.parent().unwrap()).unwrap();
         std::fs::write(&checkpoint, b"resume from step 42").unwrap();
@@ -2597,20 +3137,24 @@ mod tests {
             std::fs::write(file, b"existing weights").unwrap();
         }
         let managed = training.downloader.runtime_dir(trainer_folder()).join(trainer.marker);
+        assert!(!training.pack_ready());
         std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
         std::fs::write(&managed, b"current trainer").unwrap();
         training.remove_older_trainers();
-        assert!(old.exists(), "an unpacked marker alone cannot retire the previous runtime");
+        assert!(obsolete.exists(), "an unpacked marker alone cannot retire older runtimes");
         crate::install_record::write(
-            &training.downloader.record_of(trainer), trainer.url, "", &[managed.clone()], training.downloader.root(),
+            &training.downloader.record_of(trainer), trainer.url, crate::pin_sha::sha256(trainer.url).unwrap(),
+            std::slice::from_ref(&managed), training.downloader.root(),
         ).unwrap();
 
         let restarted = Training::new(data.path(), "yue2");
-        assert!(!old.exists(), "a verified replacement retires the old runtime at startup");
+        assert!(!obsolete.exists(), "a verified replacement retires obsolete runtimes at startup");
         assert!(restarted.pack_ready());
-        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&obsolete).unwrap();
         restarted.install_pack().await.unwrap();
-        assert!(!old.exists(), "repeat install takes the local ready path and retires old files");
+        assert!(!obsolete.exists(), "repeat install takes the local ready path and retires obsolete files");
+        assert!(restarted.downloader.is_verified_install(&PREVIOUS_TRAINER));
+        assert_eq!(std::fs::read(previous).unwrap(), b"previous trainer");
         assert_eq!(std::fs::read(managed).unwrap(), b"current trainer");
         assert_eq!(std::fs::read(checkpoint).unwrap(), b"resume from step 42");
         for asset in pack().iter().filter(|asset| asset.kind == AssetKind::Model) {
@@ -2619,10 +3163,11 @@ mod tests {
     }
 
     #[test]
-    fn the_builtin_trainer_resumes_the_previous_native_release() {
+    fn only_the_retained_trainer_resumes_the_previous_native_release() {
+        assert_eq!(retained_source().commit, BUILTIN_55_VERSION);
         let current = TrainerIdentity {
             id: BUILTIN_TRAINER.into(),
-            version: CURRENT_BUILTIN_VERSION.into(),
+            version: BUILTIN_55_VERSION.into(),
             generation: None,
             optimizer_format: YUE2_STATE_FORMAT.into(),
             weights_revision: yue_train::WEIGHTS_REVISION.into(),
@@ -2633,6 +3178,15 @@ mod tests {
         };
         assert!(current.can_resume(&saved));
         assert!(!saved.can_resume(&current));
+        let latest = TrainerIdentity { version: NATIVE_TRAINER_VERSION.into(), ..current.clone() };
+        assert_eq!(latest.builtin_package(), Some(false));
+        assert_eq!(current.builtin_package(), Some(true));
+        assert_eq!(saved.builtin_package(), None);
+        let signed = TrainerIdentity { generation: Some("signed".into()), ..current.clone() };
+        assert_eq!(signed.builtin_package(), None);
+        assert!(!latest.can_resume(&saved));
+        assert!(!latest.can_resume(&current));
+        assert!(latest.can_resume(&latest));
         saved.generation = Some("previous-generation".into());
         assert!(!current.can_resume(&saved));
         saved.generation = None;
@@ -2650,6 +3204,7 @@ mod tests {
         let record = downloader.record_of(current);
         let previous_record = downloader.record_of(&PREVIOUS_TRAINER);
         assert_ne!(record, previous_record);
+        assert_ne!(downloader.record_of(cuda12_backend()), downloader.record_of(&PREVIOUS_CUDA12_BACKEND));
         let previous = downloader.picked_into(&PREVIOUS_TRAINER).join(PREVIOUS_TRAINER.marker);
         std::fs::create_dir_all(previous.parent().unwrap()).unwrap();
         std::fs::write(&previous, b"previous trainer").unwrap();
@@ -2682,7 +3237,7 @@ mod tests {
         std::fs::write(&broken, b"the wrong archive").unwrap();
         let attempt = downloader.install_local_archive(SCOPE, current, &broken).await;
         assert!(format!("{:#}", attempt.unwrap_err()).contains("differs from the pinned"));
-        let program = training.trainer();
+        let program = training.trainer(current);
         std::fs::create_dir_all(program.parent().unwrap()).unwrap();
         crate::install_record::begin(&record).unwrap();
         std::fs::write(&program, b"partially extracted trainer").unwrap();
@@ -2701,9 +3256,48 @@ mod tests {
         ).unwrap();
         let restarted = Training::new(data.path(), "yue2");
         let (executable, identity) = restarted.select_trainer(None, Some(&saved), true).await.unwrap();
-        assert_eq!(executable, program);
-        assert_eq!(identity.version, CURRENT_BUILTIN_VERSION);
+        if trainer_source().commit != retained_source().commit {
+            // The completed upgrade is for new runs only. A previous
+            // checkpoint must never be passed to an unverified optimizer.
+            assert_eq!(executable, previous);
+            assert_eq!(identity.version, PREVIOUS_BUILTIN_VERSION);
+            let old = &selected_version(true)[0];
+            let retained = restarted.retained_trainer();
+            assert_ne!(retained, program);
+            assert_ne!(downloader.record_of(old), record);
+            std::fs::create_dir_all(retained.parent().unwrap()).unwrap();
+            std::fs::write(&retained, b"5.5 trainer").unwrap();
+            crate::install_record::write(
+                &downloader.record_of(old), old.url, crate::pin_sha::sha256(old.url).unwrap(),
+                std::slice::from_ref(&retained), downloader.root(),
+            ).unwrap();
+            let restarted = Training::new(data.path(), "yue2");
+            restarted.remove_older_trainers();
+            let (selected, old_id) = restarted.select_trainer(Some(RETAINED_TRAINER), None, false).await.unwrap();
+            assert_eq!(selected, retained);
+            assert_eq!(old_id.version, BUILTIN_55_VERSION);
+            assert_eq!(old_id.id, BUILTIN_TRAINER);
+            assert_eq!(restarted.select_trainer(None, Some(&saved), true).await.unwrap().0, retained);
+            assert_eq!(restarted.select_trainer(None, Some(&old_id), true).await.unwrap().0, retained);
+            let (executable, id) = restarted.select_trainer(None, None, true).await.unwrap();
+            assert_eq!(executable, retained);
+            assert_eq!(id.version, BUILTIN_55_VERSION);
+            assert_eq!(restarted.select_trainer(None, None, false).await.unwrap().0, program);
+            assert!(restarted.validate_version_install(true, RUACH_FTW_BASE).is_err());
+        } else {
+            assert_eq!(executable, program);
+            assert_eq!(identity.version, BUILTIN_55_VERSION);
+        }
         assert!(restarted.downloader().is_verified_install(&PREVIOUS_TRAINER));
+        if trainer_source().commit != retained_source().commit {
+            std::fs::remove_file(&previous).unwrap();
+            std::fs::remove_file(restarted.retained_trainer()).unwrap();
+            let unavailable = restarted.select_trainer(None, None, true).await.unwrap_err();
+            assert!(unavailable.to_string().contains("install the retained YuE2 5.5 trainer"));
+            assert_eq!(restarted.select_trainer(None, None, false).await.unwrap().0, program);
+            let incompatible = TrainerIdentity { optimizer_format: "incompatible".into(), ..saved };
+            assert!(restarted.select_trainer(None, Some(&incompatible), true).await.unwrap_err().to_string().contains("optimizer format"));
+        }
     }
 
     #[tokio::test]
@@ -2711,7 +3305,7 @@ mod tests {
     async fn upgrading_the_captioner_does_not_download_moss_again() {
         let root = tempfile::tempdir().unwrap();
         let training = Training::new(root.path(), "yue2");
-        let old_engine = tools_root(root.path()).join("hotstep-tools-2ef93a1c");
+        let old_engine = training.previous_trainer().parent().unwrap().to_path_buf();
         std::fs::create_dir_all(&old_engine).unwrap();
         std::fs::write(old_engine.join(CAPTIONER), b"previous captioner").unwrap();
         // The fixed model paths outlive the versioned captioner. A nonempty
@@ -2721,7 +3315,8 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, b"previous weights").unwrap();
         }
-        let missing: Vec<_> = training.listen_files().filter(|asset| !training.listen_installed(asset)).map(|asset| asset.id).collect();
+        let processor = crate::listen::Hearing { lm: "moss-lm-q4_k_m.gguf", on_card: false, seconds: 30.0 };
+        let missing: Vec<_> = listen_files_for(processor).filter(|asset| !training.listen_installed(asset)).map(|asset| asset.id).collect();
         assert_eq!(missing, ["ace-caption"]);
 
         let captioner = training.downloader.runtime_dir(trainer_folder()).join(CAPTIONER);
@@ -2730,10 +3325,19 @@ mod tests {
         drop(training);
 
         let restarted = Training::new(root.path(), "yue2");
-        assert!(restarted.listen_ready());
-        assert!(restarted.listen_status().iter().all(|file| file["installed"].as_bool() == Some(true)));
-        assert!(restarted.install_listen().await.is_ok());
+        assert!(listen_files_for(processor).all(|asset| restarted.listen_installed(asset)));
         assert!(restarted.downloader.active_for(LISTEN_SCOPE).await.is_none());
+    }
+
+
+    #[test]
+    #[cfg(windows)]
+    fn a_card_hears_with_the_cuda_captioner_of_the_trainer_archive() {
+        let card = crate::listen::Hearing { lm: "moss-lm-q8_0.gguf", on_card: true, seconds: 120.0 };
+        let ids: Vec<_> = listen_files_for(card).map(|asset| asset.id).collect();
+        assert!(ids.contains(&"music-train"), "{ids:?}");
+        assert!(!ids.contains(&"ace-caption"), "the processor build is not downloaded for a card: {ids:?}");
+        assert!(ids.contains(&"moss-lm") && !ids.contains(&"moss-lm-q4"), "{ids:?}");
     }
 
     #[cfg(windows)]
@@ -2767,6 +3371,28 @@ mod tests {
     }
 
     #[test]
+    fn rvc_optional_onnx_provider_does_not_hide_the_trainer_exit_reason() {
+        let registration = "ERROR ort: An error occurred when attempting to register `CUDAExecutionProvider`: CUDA execution provider is not enabled in this build.";
+        let mut failed = TrainerFailure::default();
+        failed.observe_rvc("Error: cannot load a recording");
+        failed.observe_rvc(registration);
+        assert!(failed.ort_cuda_unavailable);
+        assert_eq!(failed.message(), "Error: cannot load a recording");
+
+        let mut crash = TrainerFailure::default();
+        crash.observe_rvc(registration);
+        crash.observe_rvc("thread 'main' panicked at device.rs:22:1:");
+        crash.observe_rvc("CUDA out of memory");
+        assert!(crash.message().ends_with("CUDA out of memory"));
+
+        let mut fatal = TrainerFailure::default();
+        fatal.observe_rvc("Error: CUDAExecutionProvider: CUDA execution provider is not enabled in this build.");
+        fatal.observe_rvc("ERROR supervisor: trainer returned an error");
+        assert!(!fatal.ort_cuda_unavailable);
+        assert!(fatal.message().contains("CUDAExecutionProvider"));
+    }
+
+    #[test]
     fn checkpoint_write_reason_survives_the_last_trainer_line() {
         let mut failure = TrainerFailure::default();
         failure.observe("[STWrite] cannot open C:/Studio/data/adapter.safetensors for writing: Permission denied");
@@ -2777,6 +3403,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_busy_trainer_keeps_the_engine_and_replay_queue_until_the_card_is_returned() {
+        use axum::http::StatusCode;
+        let root = tempfile::tempdir().unwrap();
+        let training = Training::new(root.path(), "yue2");
+        *training.active.write().await = Some(Active { run_id: "test".into(), cancel: Default::default() });
+        let mut pending = std::collections::VecDeque::from([("replay", 1_u32), ("next", 0)]);
+        let mut stopped = false;
+        let refused = crate::unless_training(&training, async {
+            stopped = true;
+            pending.pop_front()
+        }).await;
+        assert_eq!(refused.unwrap_err(), crate::SongError::TrainingOnCard);
+        assert!(!stopped);
+        assert_eq!(training.active_run().await.as_deref(), Some("test"));
+        for code in [Some("card_busy_training"), Some("training_on_card"), None] {
+            assert!(crate::training_deferred_resume(&training, StatusCode::CONFLICT, code).await);
+        }
+        assert!(!crate::training_deferred_resume(&training, StatusCode::BAD_REQUEST, None).await);
+        let wait = training.wait_for_card();
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            _ = &mut wait => panic!("automatic recovery must wait for the running trainer"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(pending.front(), Some(&("replay", 1)));
+        training.settle("test", Ok(false), async {}, None).await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), wait).await.unwrap();
+        assert!(!crate::training_deferred_resume(&training, StatusCode::CONFLICT, None).await);
+        let resumed = crate::unless_training(&training, async { pending.pop_front() }).await.unwrap();
+        assert_eq!(resumed, Some(("replay", 1)));
+        assert_eq!(pending.front(), Some(&("next", 0)));
+    }
+
+    #[tokio::test]
+    async fn a_trainer_start_error_wakes_every_waiting_submit_after_restoration() {
+        let root = tempfile::tempdir().unwrap();
+        let training = Training::new(root.path(), "yue2");
+        *training.active.write().await = Some(Active { run_id: "test".into(), cancel: Default::default() });
+        let first = training.wait_for_card();
+        let second = training.wait_for_card();
+        tokio::pin!(first, second);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        // A missing run folder fails before spawning any trainer process.
+        let failed = training.work(&root.path().join("missing-trainer"), None, &root.path().join("missing-run"),
+            "test", vec![], Default::default()).await;
+        assert!(failed.is_err());
+        training.settle("test", failed, async {
+            assert!(training.active_run().await.is_some());
+        }, None).await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(first, second);
+        }).await.unwrap();
+        assert!(training.active_run().await.is_none());
+    }
+
+    #[tokio::test]
     async fn the_card_stays_reserved_until_the_engine_is_restored() {
         let root = tempfile::tempdir().unwrap();
         let training = Training::new(root.path(), "yue2");
@@ -2784,7 +3468,186 @@ mod tests {
             *training.active.write().await = Some(Active { run_id: "test".into(), cancel: Default::default() });
             training.settle("test", outcome, async {
                 assert_eq!(training.active_run().await.as_deref(), Some("test"));
-            }).await;
+            }, None).await;
+            assert!(training.active_run().await.is_none());
+        }
+    }
+
+    fn rvc_run_for_removal(training: &Training) -> (Run, PathBuf, PathBuf) {
+        let mut dataset = training.create_dataset("Recording set", "").unwrap();
+        dataset.items.push(serde_json::from_value(serde_json::json!({
+            "id": "clip", "title": "Recording", "file": "clip.wav", "seconds": 10.0,
+            "lyrics_state": "wanted", "style_state": "wanted"
+        })).unwrap());
+        let recording = training.dataset_dir(&dataset.id).unwrap().join("audio/clip.wav");
+        fs::write(&recording, b"recording").unwrap();
+        training.save_dataset(&dataset).unwrap();
+        let runtime = rvc_burn::Runtime::from_folder(training.root.join("burn-fixture"));
+        let (mut run, dir, _, _inputs) =
+            training.prepare_rvc_burn(&runtime, dataset, "Fixture voice", rvc_burn::Settings::default()).unwrap();
+        run.status = RunStatus::Cancelled;
+        training.save_run(&run).unwrap();
+        (run, dir, recording)
+    }
+
+    #[tokio::test]
+    async fn rvc_interrupted_removal_waits_for_the_scheduler_and_rechecks_the_run() {
+        let root = tempfile::tempdir().unwrap();
+        let training = Training::new(root.path(), crate::PRIMARY_MUSIC_ENGINE_ID);
+        let (mut run, dir, _) = rvc_run_for_removal(&training);
+        let mut scheduler = training.active.write().await;
+        let deleting = training.remove_run(&run.id, true);
+        tokio::pin!(deleting);
+        assert!(futures_util::poll!(&mut deleting).is_pending());
+        *scheduler = Some(Active { run_id: run.id.clone(), cancel: Default::default() });
+        drop(scheduler);
+        assert_eq!(deleting.await.unwrap_err().to_string(), "stop the run before removing it");
+        assert!(dir.join("run.json").is_file());
+
+        *training.active.write().await = None;
+        for status in [RunStatus::Running, RunStatus::Done, RunStatus::Completed, RunStatus::Failed] {
+            run.status = status;
+            training.save_run(&run).unwrap();
+            assert!(training.remove_run(&run.id, true).await.is_err());
+            assert_eq!(training.run(&run.id).unwrap().status, status);
+        }
+        run.status = RunStatus::Interrupted;
+        run.engine = crate::PRIMARY_MUSIC_ENGINE_ID.into();
+        training.save_run(&run).unwrap();
+        assert!(training.remove_run(&run.id, true).await.is_err());
+        assert!(dir.join("run.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn rvc_interrupted_removal_preserves_voices_and_recordings_after_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let training = Training::new(root.path(), crate::PRIMARY_MUSIC_ENGINE_ID);
+        let (mut run, dir, recording) = rvc_run_for_removal(&training);
+        run.status = RunStatus::Running;
+        training.save_run(&run).unwrap();
+        training.recover();
+        assert_eq!(training.run(&run.id).unwrap().status, RunStatus::Interrupted);
+        let (other, other_dir, _) = rvc_run_for_removal(&training);
+        *training.active.write().await = Some(Active { run_id: other.id.clone(), cancel: Default::default() });
+        let (header, data) = (serde_json::json!({
+            "__metadata__": {"producer": "burn"},
+            "enc_p.emb_phone.weight": {"shape": [768], "data_offsets": [0, 1]},
+            "emb_g.weight": {"data_offsets": [1, 2]},
+            "dec.conv_post.weight": {"data_offsets": [2, 3]},
+        }).to_string(), [1, 2, 3]);
+        let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+        weights.extend_from_slice(header.as_bytes());
+        weights.extend(data);
+        let checkpoint = dir.join("rvc-output/checkpoint/voice.best.safetensors");
+        fs::create_dir_all(checkpoint.parent().unwrap()).unwrap();
+        fs::write(&checkpoint, &weights).unwrap();
+        let voices = root.path().join("rvc/voices");
+
+        let installing = training.hold_rvc_voice_install().await;
+        let deleting = training.remove_run(&run.id, true);
+        tokio::pin!(deleting);
+        assert!(futures_util::poll!(&mut deleting).is_pending());
+        let (_, axum::Json(voice)) = crate::rvc_voices::install_trained_burn(
+            voices.clone(), training.rvc_burn_checkpoint(&run.id).unwrap(), run.name.clone(),
+        ).await.unwrap();
+        training.record_rvc_burn_voice(&run.id, &voice.id).unwrap();
+        drop(installing);
+        deleting.await.unwrap();
+
+        assert!(!dir.exists());
+        assert!(other_dir.join("run.json").is_file());
+        assert_eq!(training.active_run().await.as_deref(), Some(other.id.as_str()));
+        let restarted = Training::new(root.path(), crate::PRIMARY_MUSIC_ENGINE_ID);
+        restarted.recover();
+        assert!(!restarted.runs().iter().any(|listed| listed.id == run.id));
+        assert!(restarted.remove_run(&run.id, true).await.is_err());
+        assert_eq!(fs::read(&recording).unwrap(), b"recording");
+        assert_eq!(restarted.dataset(&run.dataset_id).unwrap().items[0].id, "clip");
+        let voice = crate::rvc_voices::read_voice(&voices, &voice.id).unwrap();
+        assert_eq!(fs::read(voices.join(&voice.id).join(voice.weights_file())).unwrap(), weights);
+    }
+
+    #[tokio::test]
+    async fn rvc_burn_training_completion_installs_the_voice_or_records_the_install_error() {
+        let root = tempfile::tempdir().unwrap();
+        let training = Training::new(root.path(), "yue2");
+        let runtime = rvc_burn::Runtime::from_folder(root.path().join("burn"));
+        let mut dataset = training.create_dataset("Из набора", "").unwrap();
+        dataset.items.push(serde_json::from_value(serde_json::json!({
+            "id": "clip", "title": "Recording", "file": "clip.wav", "seconds": 10.0,
+            "lyrics_state": "wanted", "style_state": "wanted"
+        })).unwrap());
+        let audio = training.dataset_dir(&dataset.id).unwrap().join("audio/clip.wav");
+        std::fs::write(audio, b"unused recording fixture").unwrap();
+        let header = serde_json::to_vec(&serde_json::json!({
+            "__metadata__": {"producer": "burn"},
+            "enc_p.emb_phone.weight": {"shape": [768], "data_offsets": [0, 1]},
+            "emb_g.weight": {"data_offsets": [1, 2]},
+            "dec.conv_post.weight": {"data_offsets": [2, 3]},
+        })).unwrap();
+        let mut voice = (header.len() as u64).to_le_bytes().to_vec();
+        voice.extend(header);
+        voice.extend([1, 2, 3]);
+
+        let voices_root = root.path().join("rvc/voices");
+        for (name, expected, checkpoint_bytes) in [
+            ("  ", "Из набора", voice.as_slice()),
+            (" Свой голос ", "Свой голос", b"bad checkpoint".as_slice()),
+        ] {
+            let (run, run_dir, _, _inputs) = training.prepare_rvc_burn(
+                &runtime, dataset.clone(), name, rvc_burn::Settings::default(),
+            ).unwrap();
+            assert_eq!(run.name, expected);
+            let checkpoint = run_dir.join(rvc_burn::CHECKPOINT);
+            std::fs::write(&checkpoint, checkpoint_bytes).unwrap();
+            training.settle(&run.id, Ok(true), async {}, Some(voices_root.clone())).await;
+
+            let completed = training.run(&run.id).unwrap();
+            assert_eq!(completed.status, RunStatus::Completed);
+            assert_eq!(serde_json::to_value(&completed).unwrap()["status"], "completed");
+            assert!(completed.error.is_none());
+            assert_eq!(training.rvc_burn_checkpoint(&run.id).unwrap(), checkpoint);
+            if checkpoint_bytes == voice.as_slice() {
+                assert!(completed.install_error.is_none());
+                let installed = crate::rvc_voices::read_voice(&voices_root, &completed.rvc_voice_id.unwrap()).unwrap();
+                assert_eq!(serde_json::to_value(installed).unwrap()["model_name"], expected);
+            } else {
+                assert!(completed.rvc_voice_id.is_none());
+                let failure = completed.install_error.unwrap();
+                assert_eq!(failure.code, "voice_install_failed");
+                assert!(!failure.error.is_empty());
+
+                std::fs::write(&checkpoint, &voice).unwrap();
+                let (_, installed) = crate::rvc_voices::install_trained_burn(
+                    voices_root.clone(), checkpoint, completed.name,
+                ).await.unwrap();
+                training.record_rvc_burn_voice(&run.id, &installed.0.id).unwrap();
+                let retried = training.run(&run.id).unwrap();
+                assert_eq!(retried.rvc_voice_id.as_deref(), Some(installed.0.id.as_str()));
+                assert!(retried.install_error.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rvc_burn_training_refuses_empty_and_missing_datasets_with_codes() {
+        let root = tempfile::tempdir().unwrap();
+        let training = Arc::new(Training::new(root.path(), "yue2"));
+        let dataset = training.create_dataset("Empty", "").unwrap();
+        for (dataset, code) in [(dataset.id.as_str(), "training_no_items"), ("missing", "training_failed")] {
+            let (status, error) = training.start_rvc_burn(
+                rvc_burn::Runtime::from_folder(root.path().join("burn")),
+                dataset,
+                "",
+                rvc_burn::Settings::default(),
+                root.path().join("rvc/voices"),
+                CardHooks {
+                    take: Box::new(|| Box::pin(async { panic!("refused training took the card") })),
+                    give_back: Box::new(|| Box::pin(async {})),
+                },
+            ).await.unwrap_err();
+            assert_eq!(status, crate::StatusCode::CONFLICT);
+            assert_eq!(error.0["code"], code);
             assert!(training.active_run().await.is_none());
         }
     }
@@ -2817,8 +3680,11 @@ mod tests {
             output_adapter: None,
             hotstep_sa3_settings: None,
             hotstep_heartmula_settings: None,
+            flash_settings: None,
             rvc_burn_settings: None,
             rvc_voice_id: None,
+            install_error: None,
+            code: None,
         };
         training.save_run(&run).unwrap();
         training.append_step("r1", record(3)).unwrap();
@@ -2954,5 +3820,51 @@ mod import_tests {
         for key in ["commit", "release_tag", "asset", "bytes"] {
             assert_eq!(train[key], midi[key], "{key}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_training_selects_a_native_archive_for_each_cuda_build() {
+        use crate::hardware::CudaBuild;
+
+        let source = trainer_source();
+        let cuda13 = &pack_for(Some(CudaBuild::Cuda13))[0];
+        let cuda12 = &pack_for(Some(CudaBuild::Cuda12))[0];
+        assert_eq!(cuda13.relative_path, source.linux_asset);
+        assert_eq!(cuda12.relative_path, source.linux_cuda12_asset);
+        assert_ne!(cuda13.unzip_into, cuda12.unzip_into);
+        for asset in [cuda13, cuda12] {
+            assert!(asset.relative_path.ends_with(".tar.gz"));
+            assert!(asset.url.ends_with(asset.relative_path));
+            assert_eq!(asset.marker, "music-train");
+            assert!(!asset.is_windows_runtime());
+            if asset.bytes > 0 {
+                crate::downloads::validate_download(asset).unwrap();
+            }
+
+            let unpublished = Asset { bytes: 0, ..*asset };
+            let error = crate::downloads::validate_download(&unpublished).unwrap_err();
+            assert!(error.to_string().contains("training package for Linux has not been published yet"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_training_still_downloads_the_shared_zip() {
+        use crate::hardware::CudaBuild;
+
+        for build in [CudaBuild::Cuda13, CudaBuild::Cuda12] {
+            let asset = &pack_for(Some(build))[0];
+            assert_eq!(asset.relative_path, trainer_source().asset);
+            assert!(asset.relative_path.ends_with(".zip"));
+            assert_eq!(asset.marker, "music-train.exe");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_windows_trainer_archive_is_refused_on_unix() {
+        let error = crate::downloads::validate_download(&PREVIOUS_TRAINER).unwrap_err();
+        assert!(error.to_string().contains("is a Windows build and is not available on this platform yet"));
     }
 }

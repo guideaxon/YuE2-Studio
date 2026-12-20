@@ -1,16 +1,17 @@
 #!/bin/bash
 # The Linux x86-64 .deb and AppImage, built on this machine in an Ubuntu 22.04 container (glibc 2.35, so they run there and on anything newer; Docker under WSL on
 # Windows) from the committed HEAD. Only the .dmg is built on GitHub (release-unix.yml): there is no Mac here.
-#   scripts/build-linux-docker.sh <output folder> [cache folder]
+#   scripts/build-linux-docker.sh <output folder> [cache folder] [studio|flash]
 # The cache keeps Rust, Node, the cargo target and the engine build between runs.
 set -euo pipefail
 
 if [ "${1:-}" = "--inside" ]; then
   export DEBIAN_FRONTEND=noninteractive APPIMAGE_EXTRACT_AND_RUN=1 RUSTUP_TOOLCHAIN=stable CARGO_TERM_COLOR=never
   export CARGO_HOME=/cache/cargo RUSTUP_HOME=/cache/rustup npm_config_cache=/cache/npm PATH=/cache/cargo/bin:/cache/node/bin:$PATH
+  export CCACHE_DIR=/cache/ccache CCACHE_MAXSIZE=20G
   echo "[..] packages"
   apt-get update -q >/dev/null
-  apt-get install -y -q --no-install-recommends build-essential pkg-config cmake ninja-build nasm autoconf automake libtool \
+  apt-get install -y -q --no-install-recommends ccache build-essential pkg-config cmake ninja-build nasm autoconf automake libtool \
     curl ca-certificates git unzip xz-utils libssl-dev libasound2-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
     librsvg2-dev patchelf file libfuse2 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav libvulkan-dev >/dev/null
   if [ ! -x /cache/node/bin/node ]; then
@@ -37,14 +38,29 @@ if [ "${1:-}" = "--inside" ]; then
   dpkg -i /tmp/cuda-keyring.deb >/dev/null
   mkdir -p /cache/apt
   apt-get update -q >/dev/null
-  apt-get install -y -q --no-install-recommends -o Dir::Cache::Archives=/cache/apt cuda-nvcc-$cuda cuda-cudart-dev-$cuda libcublas-dev-$cuda >/dev/null
+  apt-get install -y -q --no-install-recommends -o Dir::Cache::Archives=/cache/apt cuda-nvcc-$cuda cuda-cudart-dev-$cuda cuda-nvml-dev-$cuda libcublas-dev-$cuda >/dev/null
   # the CUDA 12 backend's toolkit beside it, from the same repository (the audio.cpp server's CUDA 12 build is 12.9 too)
-  apt-get install -y -q --no-install-recommends -o Dir::Cache::Archives=/cache/apt cuda-nvcc-12-9 cuda-cudart-dev-12-9 libcublas-dev-12-9 >/dev/null
+  apt-get install -y -q --no-install-recommends -o Dir::Cache::Archives=/cache/apt cuda-nvcc-12-9 cuda-cudart-dev-12-9 cuda-nvml-dev-12-9 libcublas-dev-12-9 >/dev/null
   export PATH=/usr/local/cuda-13.3/bin:$PATH CUDA12_ROOT=/usr/local/cuda-12.9
-  echo "[..] source $(git -c safe.directory=/src -C /src rev-parse --short HEAD)"
+  revision=$(git -c safe.directory=/src -C /src rev-parse HEAD)
+  echo "[..] source $revision"
   rm -rf /cache/src && mkdir -p /cache/src
-  git -c safe.directory=/src -C /src archive HEAD | tar -x -C /cache/src
+  git -c safe.directory=/src -C /src archive "$revision" | tar -x -C /cache/src
   cd /cache/src
+  if [[ ${2:-studio} == flash ]]; then
+    export YUE_ENGINE_BUILD_ROOT=/cache/flash
+    for target in ace-server am-server; do
+      for backend in cpu cuda13 cuda12 cuda12-volta vulkan; do
+        if [[ $target == am-server && $backend == cuda12-volta ]]; then continue; fi
+        bash scripts/build-recipe-runtime.sh "$target" "$backend" /out
+      done
+    done
+    exit 0
+  fi
+  # An archive has no .git. Read history from the read-only mount at the
+  # exact revision archived above, writing only inside the build tree.
+  (cd /src && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/src \
+    node /cache/src/scripts/changelog.mjs --revision "$revision")
   export CARGO_TARGET_DIR=/cache/target
   ln -sfn /cache/target desktop/src-tauri/target
   echo "[..] build (log: build.log)"
@@ -75,18 +91,11 @@ if [ "${1:-}" = "--inside" ]; then
   found="$(dpkg-deb -f "$deb" Package)"
   [ "$found" = "$package" ] || { echo "[ERROR] $deb is the package $found, not $package"; exit 1; }
   listing="$(dpkg-deb -c "$deb")"
-  for file in root.json url.txt; do
-    grep -qF "usr/lib/${product}/component-channel/$file" <<< "$listing" || { echo "[ERROR] $deb lacks component-channel/$file"; exit 1; }
-  done
   grep -qF " usr/share/applications/${product}.desktop" <<< "$listing" || { echo "[ERROR] $deb has no ${product}.desktop"; exit 1; }
   grep -qF " usr/lib/${product}/resources/yue2-cpp/yue-server" <<< "$listing" || { echo "[ERROR] $deb carries no YuE2 engine"; exit 1; }
   rm -rf /tmp/appimage-check && mkdir -p /tmp/appimage-check
   # the .desktop at the image's root is a link into usr/share/applications: take the file it points to
   (cd /tmp/appimage-check && env -u APPIMAGE_EXTRACT_AND_RUN "$appimage" --appimage-extract 'usr/share/applications/*.desktop' >/dev/null)
-  (cd /tmp/appimage-check && env -u APPIMAGE_EXTRACT_AND_RUN "$appimage" --appimage-extract 'usr/lib/*/component-channel/*' >/dev/null)
-  for file in root.json url.txt; do
-    cmp "distribution/channels/stable/bootstrap/$file" "/tmp/appimage-check/squashfs-root/usr/lib/$product/component-channel/$file"
-  done
   grep -qx "Name=${product}" /tmp/appimage-check/squashfs-root/usr/share/applications/*.desktop || { echo "[ERROR] $appimage is not ${product}"; exit 1; }
   echo "[OK] packages are ${product}: deb ${found}, AppImage $(basename /tmp/appimage-check/squashfs-root/usr/share/applications/*.desktop)"
   cp "$deb" "/out/YuE2-Studio-${version}-linux-amd64.deb"
@@ -101,4 +110,5 @@ cache="${2:-$HOME/yue2-linux2204-cache}"
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 mkdir -p "$out" "$cache"
 cp "$repo/scripts/build-linux-docker.sh" "$out/.build-linux-docker.sh"
-docker run --rm -v "$repo:/src:ro" -v "$(cd "$out" && pwd):/out" -v "$cache:/cache" ubuntu:22.04 bash /out/.build-linux-docker.sh --inside
+case ${3:-studio} in studio|flash) ;; *) echo 'Expected studio or flash' >&2; exit 2 ;; esac
+docker run --rm -v "$repo:/src:ro" -v "$(cd "$out" && pwd):/out" -v "$cache:/cache" ubuntu:22.04 bash /out/.build-linux-docker.sh --inside "${3:-studio}"

@@ -59,11 +59,54 @@ export interface RecipeField {
   off_when?: FieldCondition;
 }
 
+type CatalogueText = Record<string, string> & { en: string };
+
+export interface TrainerRecipeField extends Pick<RecipeField, 'key' | 'kind' | 'min' | 'max' | 'step' | 'choices'> {
+  label: CatalogueText;
+  hint?: Partial<CatalogueText>;
+  default: Recipe[string];
+}
+
+export interface TrainerRecipeSchema {
+  schema: 1;
+  id: string;
+  revision: string;
+  fields: TrainerRecipeField[];
+}
+
+export interface TrainerRecipeSubmission {
+  schema: 1;
+  id: string;
+  revision: string;
+  values: Recipe;
+}
+
+export function trainerRecipeSubmission(schema?: TrainerRecipeSchema, draft?: TrainerRecipeSubmission): TrainerRecipeSubmission | undefined {
+  if (!schema) return undefined;
+  const edited = draft?.id === schema.id && draft.revision === schema.revision ? draft.values : undefined;
+  const values = Object.fromEntries(schema.fields.map(field => [field.key, edited?.[field.key] ?? field.default]));
+  return { schema: 1, id: schema.id, revision: schema.revision, values };
+}
+
+export interface TrainingTrainer {
+  id: string;
+  label: string;
+  version: string;
+  bytes: number;
+  installed: boolean;
+  installed_version?: string | null;
+  supports_native_bases?: boolean;
+  recipe_schema?: TrainerRecipeSchema;
+  recipe_presets?: { id: string; label: CatalogueText; values: Recipe }[];
+}
+
 export type RunStatus = 'running' | 'done' | 'failed' | 'cancelled' | 'interrupted';
 
 export interface TrainingRun {
   id: string;
   rvc_voice_id?: string;
+  /** The finished voice was trained but not installed: why. */
+  install_error?: { code: string; error: string } | null;
   trainer?: { id: string; version: string; generation: string | null; optimizer_format: string; weights_revision: string };
   training_base?: { id: string; checkpoint_sha256: string; companion_sha256: string };
   rvc_checkpoint_ready?: boolean;
@@ -115,12 +158,14 @@ export function stepsDone(lastStep: number | undefined, part: TrainingRun['step_
 export interface TrainingState {
   pack: PackFile[];
   pack_ready: boolean;
+  flash_trainer_ready?: boolean;
+  flash_limits?: { max_seconds: number; frames_per_second: number; dit_min_frames: number };
   trainer_weights_ready?: boolean;
   training_shared_weights_ready?: boolean;
-  training_bases?: { id: string; label: string; bytes: number; installed: boolean; note: string }[];
+  training_bases?: { id: string; label: string; bytes: number; installed: boolean; note: string; requires_native_bases?: boolean }[];
   training_base_download?: TrainingState['download'];
   training_own_base_folder?: string;
-  trainers?: { id: string; label: string; version: string; bytes: number; installed: boolean; installed_version?: string | null }[];
+  trainers?: TrainingTrainer[];
   /** The vocal separator the previous recipe's lyric timing needs. */
   separator_ready: boolean;
   recipe_defaults: Recipe;
@@ -150,13 +195,15 @@ export interface TrainingState {
 }
 
 import type { RuntimeArchive } from '../components/ManualDownloads';
+import { formatSize } from './fileSize';
+import { ApiError } from './rvcVoices';
 import { SELF_READ } from './studioQueries';
 
 async function call<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
   if (response.status === 204) return undefined as T;
   const body = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(body?.error || `Training: HTTP ${response.status}`);
+  if (!response.ok) throw new ApiError(body?.error || `Training: HTTP ${response.status}`, typeof body?.code === 'string' ? body.code : null, response.status);
   return body as T;
 }
 
@@ -201,14 +248,16 @@ export const updateItem = (id: string, item: string, patch: Partial<Pick<Dataset
   call<Dataset>(`/v1/training/datasets/${id}/items/${item}`, json('PATCH', patch));
 export const deleteItem = (id: string, item: string) => call<Dataset>(`/v1/training/datasets/${id}/items/${item}`, { method: 'DELETE' });
 
-export const startRun = (datasetId: string, name: string, recipe: Recipe, trainerId?: string, baseId?: string) =>
-  call<TrainingRun>('/v1/training/runs', json('POST', { dataset_id: datasetId, name, recipe, trainer_id: trainerId, base_id: baseId }));
-export const installTrainingBase = (baseId: string) =>
-  call<{ started: boolean }>(`/v1/training/bases/${encodeURIComponent(baseId)}/install`, { method: 'POST' });
+const recipePayload = (recipe: Recipe, extension?: TrainerRecipeSubmission) => extension ? { ...recipe, extension } : recipe;
+
+export const startRun = (datasetId: string, name: string, recipe: Recipe, trainerId?: string, baseId?: string, extension?: TrainerRecipeSubmission) =>
+  call<TrainingRun>('/v1/training/runs', json('POST', {
+    dataset_id: datasetId, name, recipe: recipePayload(recipe, extension), trainer_id: trainerId, base_id: baseId,
+  }));
+export const installTrainingBase = (baseId: string, trainerId?: string) =>
+  call<{ started: boolean }>(`/v1/training/bases/${encodeURIComponent(baseId)}/install${trainerId ? '?trainer_id=' + encodeURIComponent(trainerId) : ''}`, { method: 'POST' });
 export const cancelTrainingBase = () =>
   call<{ cancelled: boolean }>('/v1/training/bases/cancel', { method: 'POST' });
-export const installSignedTrainer = (trainerId: string) =>
-  call<unknown>(`/v1/components/music-engines/${encodeURIComponent(trainerId)}/install`, { method: 'POST' });
 export interface RvcBurnStatus {
   ready: boolean; cuda: boolean; missing: string[]; folder: string;
   installable: boolean; missing_bytes: number; install_reason: string | null;
@@ -222,6 +271,14 @@ export const startRvcBurnTraining = (datasetId: string, name: string, settings: 
   call<TrainingRun>('/v1/training/rvc-burn', json('POST', { dataset_id: datasetId, name, settings }));
 export const installRvcBurnVoice = (runId: string) =>
   call<{ id: string }>(`/v1/training/rvc-burn/${encodeURIComponent(runId)}/install`, { method: 'POST' });
+export const deleteInterruptedRvcRun = (runId: string) =>
+  call<void>(`/v1/training/runs/${encodeURIComponent(runId)}?interrupted_rvc=true`, { method: 'DELETE' });
+export const installFlashTraining = () => call<{ started: boolean }>('/v1/training/hotstep-flash/install', { method: 'POST' });
+export const startFlashTraining = (dataset: Dataset, profile: string, settings: Record<string, number | string>, confirmed: boolean) =>
+  call<TrainingRun>('/v1/training/hotstep-flash', json('POST', {
+    dataset_id: dataset.id, name: dataset.name, flash: { profile, settings }, generate_from_prompts: confirmed,
+  }));
+
 export interface Sa3TrainingStatus {
   cuda: boolean;
   installable: boolean;
@@ -245,12 +302,7 @@ export const listenCheckpoints = (id: string) =>
 export const installCheckpoint = (id: string, step: number, name?: string) =>
   call<{ id: string }>(`/v1/training/runs/${id}/checkpoints/${step}/install`, json('POST', { name }));
 
-export function downloadSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 ** 2) return `${Math.round(bytes / 1024)} KB`;
-  if (bytes < 1024 ** 3) return `${Math.round(bytes / 1024 ** 2)} MB`;
-  return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
-}
+export const downloadSize = formatSize;
 export const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
 
 /** Has the writing assistant write a song's structured caption, for engines that train on one. */
@@ -296,7 +348,8 @@ export const prepareDataset = (id: string, request: PrepareRequest) => call<Prep
 export const takeAsIs = (id: string, items?: string[]) => call<Dataset>(`/v1/training/datasets/${id}/take-as-is`, json('POST', { items }));
 export const cancelPrepare = () => call<void>('/v1/training/prepare/cancel', { method: 'POST' });
 /** Starts this run once the preparation at work is done, or no run with null. */
-export const setTrainAfter = (train: { name: string; recipe: Recipe; base_id?: string } | null) => call<void>('/v1/training/prepare/train-after', json('POST', { train }));
+export const setTrainAfter = (train: { name: string; recipe: Recipe; base_id?: string; trainer_id?: string } | null, extension?: TrainerRecipeSubmission) =>
+  call<void>('/v1/training/prepare/train-after', json('POST', { train: train ? { ...train, recipe: recipePayload(train.recipe, extension) } : null }));
 
 /** A file picked or dropped, with the folder it came from inside what was chosen. */
 export interface PickedFile {

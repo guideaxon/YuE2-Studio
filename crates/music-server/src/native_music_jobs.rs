@@ -1,46 +1,311 @@
 use super::*;
 use tokio::sync::{mpsc, oneshot};
 
+#[derive(Deserialize)]
+pub(super) struct PromptCheckRequest {
+    #[serde(default)]
+    caption: String,
+    #[serde(default)]
+    lyrics: String,
+    #[serde(default)]
+    instrumental: bool,
+}
+
+/// What MiniMax Music3 would do with a caption and lyrics before it is asked to sing them: the lyrics lines whose
+/// words it drops, a song that never names its singer's gender, and the prompt against the 5000-token budget. A
+/// running engine counts the tokens itself; without one the count is an estimate and says so.
+pub(super) async fn check_prompt(
+    State(state): State<AppState>,
+    Json(request): Json<PromptCheckRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<ApiError>)> {
+    let (tokens, exact) = match state.minimax.running_client().await {
+        Some(client) => (
+            client.tokenize(&request.caption, &request.lyrics).await
+                .map_err(|error| api_error(StatusCode::BAD_GATEWAY, format!("{error:#}")))?,
+            true,
+        ),
+        None => (prompt_check::estimate_tokens(&request.caption, &request.lyrics), false),
+    };
+    let found = prompt_check::check(&request.caption, &request.lyrics, request.instrumental, tokens, exact);
+    Ok(Json(serde_json::to_value(found).map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?))
+}
+
 type CancelReply = oneshot::Sender<Result<(), String>>;
 pub(super) type CancelSender = mpsc::Sender<CancelReply>;
 
+/// Only these stage codes can be sent for failed Flash jobs. The error chain
+/// stays local and can contain prompts, server replies and filesystem paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecipeFailure {
+    Runtime,
+    Model,
+    Timeout,
+    Render,
+    Output,
+    Import,
+}
+
+impl std::fmt::Display for RecipeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Runtime => "flash_runtime",
+            Self::Model => "flash_model",
+            Self::Timeout => "flash_timeout",
+            Self::Render => "flash_render",
+            Self::Output => "flash_output",
+            Self::Import => "flash_import",
+        })
+    }
+}
+
+impl std::error::Error for RecipeFailure {}
+
+impl RecipeFailure {
+    pub(super) fn from_error(error: &anyhow::Error) -> Self {
+        error.downcast_ref::<Self>().copied().unwrap_or(Self::Render)
+    }
+}
+
+pub(super) struct ReportModel {
+    engine: &'static str,
+    set: Option<String>,
+    parts: Vec<String>,
+}
+
+impl ReportModel {
+    fn legacy(engine: &'static str, set: &'static str) -> Self {
+        Self { engine, set: Some(set.to_owned()), parts: vec![engine.to_owned()] }
+    }
+
+    /// The profile and roles come from the signed catalogue snapshot used to
+    /// launch this job, not from the request or the current Studio selection.
+    pub(super) fn recipe(engine: &'static str, profile: &str, primary: &'static str, roles: &Value) -> Self {
+        let report_id = |id: &str| {
+            (1..=80).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+        };
+        let mut parts = vec![engine.to_owned()];
+        if let Some(roles) = roles.as_object() {
+            parts.extend(roles.values().filter_map(Value::as_str).filter(|id| report_id(id)).map(str::to_owned));
+        }
+        if report_id(primary) && !parts.iter().any(|part| part.as_str() == primary) {
+            parts.push(primary.to_owned());
+        }
+        Self { engine, set: report_id(profile).then(|| profile.to_owned()), parts }
+    }
+}
+
 /// Capture the terminal state before releasing the job lock. Audio duration
 /// comes from tracks already imported, including every member of a batch.
-pub(super) struct SongReport {
-    status: MusicJobStatus,
-    tracks: u64,
-    seconds: f64,
+#[derive(Debug, PartialEq)]
+pub(super) enum SongReport {
+    Done { tracks: u64, seconds: f64 },
+    Failed,
+    Cancelled,
+    None,
 }
 
 impl SongReport {
     pub(super) fn from_job(job: &MusicJob) -> Self {
-        Self { status: job.status.clone(), tracks: job.songs.len() as u64, seconds: songs_seconds(&job.songs) }
+        Self::from_status(&job.status, job.songs.len() as u64, songs_seconds(&job.songs))
+    }
+
+    fn from_status(status: &MusicJobStatus, tracks: u64, seconds: f64) -> Self {
+        match status {
+            MusicJobStatus::Completed if tracks > 0 => Self::Done { tracks, seconds },
+            MusicJobStatus::Failed => Self::Failed,
+            MusicJobStatus::Cancelled => Self::Cancelled,
+            _ => Self::None,
+        }
     }
 
     pub(super) async fn record(self, state: &AppState, engine: &'static str, set: &'static str, elapsed: std::time::Duration) {
-        self.record_on(state, engine, set, elapsed, None).await;
+        self.record_on(state, ReportModel::legacy(engine, set), elapsed, None, None).await;
     }
 
-    pub(super) async fn record_on(self, state: &AppState, engine: &'static str, set: &'static str, elapsed: std::time::Duration, backend: Option<&'static str>) {
+    pub(super) async fn record_on(
+        self, state: &AppState, model: ReportModel,
+        elapsed: std::time::Duration, backend: Option<&'static str>, failure: Option<RecipeFailure>,
+    ) {
         let Some(hub) = state.hub.as_ref().map(|hub| hub.for_scheduled_report()) else { return };
-        if let Err(error) = tokio::task::spawn_blocking(move || match self.status {
-            MusicJobStatus::Completed if self.tracks > 0 => {
-                hub.count("songs", self.tracks);
-                hub.count("song_done", 1);
-                if hub.telemetry_on() {
-                    if let Some(backend) = backend {
-                        hub.computes_on(backend);
-                    }
-                    hub.used_models(Some(set), &[engine.to_string()], self.tracks);
-                    hub.worked_on("song", Some(set), self.seconds, elapsed);
-                }
-            }
-            MusicJobStatus::Failed => hub.count("song_failed", 1),
-            MusicJobStatus::Cancelled => hub.count("song_cancelled", 1),
-            _ => {}
+        let engine = model.engine;
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            self.write_hub(&hub, &model, elapsed, backend, failure);
         }).await {
             studio_log!("[ERROR] recording {engine} job outcome: {error}");
         }
+    }
+
+    fn write_hub(
+        self, hub: &studio_hub_client::Hub, model: &ReportModel,
+        elapsed: std::time::Duration, backend: Option<&str>, failure: Option<RecipeFailure>,
+    ) {
+        match self {
+            Self::Done { tracks, seconds } => {
+                hub.count("songs", tracks);
+                hub.count("song_done", 1);
+                if hub.telemetry_on() {
+                    if let Some(backend @ ("cpu" | "cuda" | "vulkan" | "metal" | "rocm")) = backend {
+                        hub.computes_on(backend);
+                    }
+                    hub.used_models(model.set.as_deref(), &model.parts, tracks);
+                    hub.worked_on("song", model.set.as_deref(), seconds, elapsed);
+                }
+            }
+            Self::Failed => {
+                hub.count("song_failed", 1);
+                if let Some(reason) = failure.filter(|_| hub.telemetry_on()) {
+                    hub.failed("song", &reason.to_string());
+                }
+            }
+            Self::Cancelled => hub.count("song_cancelled", 1),
+            Self::None => {}
+        }
+    }
+}
+
+#[test]
+fn only_a_completed_track_produces_speed_and_failure_details_are_allowlisted() {
+    assert_eq!(SongReport::from_status(&MusicJobStatus::Completed, 1, 12.0),
+        SongReport::Done { tracks: 1, seconds: 12.0 });
+    assert_eq!(SongReport::from_status(&MusicJobStatus::Completed, 0, 12.0), SongReport::None);
+    assert_eq!(SongReport::from_status(&MusicJobStatus::Failed, 1, 12.0), SongReport::Failed);
+    assert_eq!(SongReport::from_status(&MusicJobStatus::Cancelled, 0, 0.0), SongReport::Cancelled);
+
+    let error = anyhow::anyhow!("private raw error").context(RecipeFailure::Model);
+    assert_eq!(RecipeFailure::from_error(&error).to_string(), "flash_model");
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+    use studio_hub_client::{Hub, HubConfig};
+
+    fn hub_at(path: &std::path::Path) -> Hub {
+        Hub::new(HubConfig {
+            app: PROGRAM_ID.into(),
+            version: "6.0.0".into(),
+            data_dir: path.to_path_buf(),
+            http: reqwest::Client::new(),
+            os_label: "test".into(),
+            gpu: hub_gpu("nvidia", 24.0, "cuda", Some((8, 9))),
+            ui_lang: "en".into(),
+            urls: vec![],
+        }).unwrap().for_scheduled_report()
+    }
+
+    fn today() -> String {
+        chrono::Utc::now().format("%Y-%m-%d").to_string()
+    }
+
+    #[test]
+    fn flash_report_uses_the_profile_parts_measured_seconds_and_observed_device() {
+        for (engine, profile, primary, roles, backend) in [
+            (audio_cpp_music::ENGINE, "ace_music_q8_0", "ace-music-flash-q8_0",
+                json!({"model":"ace-music-flash-q8_0"}), None),
+            (hotstep_cover::ENGINE, "hotstep-flash-q8_0", "ace-music-flash-dit-q8_0",
+                json!({"dit":"ace-music-flash-dit-q8_0", "lm":"ace-music-flash-lm-q8_0", "decoder":"ace-music-flash-decoder-f16"}), Some("cpu")),
+            (music_recipes::ACEMUSIC, "acemusic-flash-bf16", "ace-flash-am-dit-bf16",
+                json!({"dit":"ace-flash-am-dit-bf16", "lm":"ace-flash-am-lm-bf16", "decoder":"ace-flash-am-decoder-f32"}), Some("cuda")),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let hub = hub_at(root.path());
+            hub.acknowledge(true);
+            let model = ReportModel::recipe(engine, profile, primary, &roles);
+            SongReport::Done { tracks: 2, seconds: 61.25 }
+                .write_hub(&hub, &model, Duration::from_millis(20_250), backend, None);
+            let report = hub.report_for(&today()).unwrap();
+            assert_eq!(report.schema, 1);
+            assert_eq!(report.gpu.backend, "cuda");
+            assert_eq!(report.gpu.active.as_deref(), backend);
+            assert_eq!(report.counts["songs"], 2);
+            assert_eq!(report.counts["song_done"], 1);
+            assert_eq!(report.counts["song_media_s"], 61);
+            assert_eq!(report.counts["song_work_s"], 20);
+            assert_eq!(report.model_sets.len(), 1);
+            let mut components: Vec<_> = roles.as_object().unwrap().values().map(|id| id.as_str().unwrap()).collect();
+            components.push(engine);
+            components.sort_unstable();
+            let set = &report.model_sets[0];
+            assert_eq!(set.set.as_deref(), Some(profile));
+            assert_eq!(set.count, 2);
+            assert_eq!(set.components.iter().map(String::as_str).collect::<Vec<_>>(), components);
+            assert_eq!(report.speed.len(), 1);
+            let speed = &report.speed[0];
+            assert_eq!(speed.set.as_deref(), Some(profile));
+            assert_eq!((speed.kind.as_str(), speed.media_s, speed.work_s), ("song", 61, 20));
+        }
+    }
+
+    #[test]
+    fn flash_report_keeps_only_fixed_failure_reasons_and_counts_cancel_separately() {
+        let root = tempfile::tempdir().unwrap();
+        let hub = hub_at(root.path());
+        hub.acknowledge(true);
+        let model = ReportModel::recipe(hotstep_cover::ENGINE, "hotstep-flash-q8_0", "dit-q8", &Value::Null);
+        let raw = anyhow::anyhow!("private-canary: prompt, lyrics, ABC and C:/user/file.wav")
+            .context(RecipeFailure::Output);
+        SongReport::Failed.write_hub(&hub, &model, Duration::from_secs(20), Some("cuda"), Some(RecipeFailure::from_error(&raw)));
+        SongReport::Cancelled.write_hub(&hub, &model, Duration::from_secs(10), Some("cuda"), None);
+        let report = hub.report_for(&today()).unwrap();
+        assert_eq!(report.counts["song_failed"], 1);
+        assert_eq!(report.counts["song_cancelled"], 1);
+        assert!(!report.counts.contains_key("song_done"));
+        assert!(report.speed.is_empty() && report.model_sets.is_empty() && report.gpu.active.is_none());
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].reason, "flash_output");
+        let sent = serde_json::to_string(&report).unwrap();
+        assert!(!sent.contains("private-canary") && !sent.contains("C:/user/file.wav"));
+        assert_eq!(RecipeFailure::from_error(&anyhow::anyhow!("private-canary")).to_string(), "flash_render");
+    }
+
+    #[test]
+    fn flash_report_does_not_export_unacknowledged_or_opted_out_jobs() {
+        let root = tempfile::tempdir().unwrap();
+        let hub = hub_at(root.path());
+        let model = ReportModel::recipe(music_recipes::ACEMUSIC, "acemusic-flash-bf16", "dit-bf16", &Value::Null);
+        let record = || SongReport::Done { tracks: 1, seconds: 60.0 }
+            .write_hub(&hub, &model, Duration::from_secs(20), Some("cuda"), None);
+        record();
+        assert!(hub.report_for(&today()).is_none());
+
+        hub.acknowledge(true);
+        record();
+        assert_eq!(hub.report_for(&today()).unwrap().counts["songs"], 1);
+        hub.set_telemetry(false);
+        record();
+        SongReport::Failed.write_hub(&hub, &model, Duration::ZERO, None, Some(RecipeFailure::Render));
+        SongReport::Cancelled.write_hub(&hub, &model, Duration::ZERO, None, None);
+        assert!(hub.report_for(&today()).is_none());
+
+        hub.set_telemetry(true);
+        hub.count("fixture", 1);
+        let report = hub.report_for(&today()).unwrap();
+        assert_eq!(report.counts.len(), 1);
+        assert_eq!(report.counts["fixture"], 1);
+        assert!(report.speed.is_empty() && report.model_sets.is_empty() && report.failures.is_empty() && report.gpu.active.is_none());
+    }
+
+    #[test]
+    fn flash_report_does_not_invent_backends_or_publish_paths_and_preserves_legacy_sets() {
+        let root = tempfile::tempdir().unwrap();
+        let hub = hub_at(root.path());
+        hub.acknowledge(true);
+        let model = ReportModel::recipe(audio_cpp_music::ENGINE, "ace_music_test", "primary-q8",
+            &json!({"model":"primary-q8", "not_a_catalogue_id":"private-canary/caption", "invalid":42}));
+        SongReport::Done { tracks: 1, seconds: 12.0 }
+            .write_hub(&hub, &model, Duration::from_secs(3), Some("private-canary"), None);
+        let legacy = ReportModel::legacy(hotstep_cover::ENGINE, "hotstep.minimax");
+        SongReport::Done { tracks: 1, seconds: 30.0 }
+            .write_hub(&hub, &legacy, Duration::from_secs(10), None, None);
+
+        let report = hub.report_for(&today()).unwrap();
+        assert!(report.gpu.active.is_none());
+        assert_eq!(report.speed.len(), 2, "unknown device does not suppress speed");
+        assert_eq!(report.speed[1].set.as_deref(), Some("hotstep.minimax"));
+        assert_eq!(report.model_sets[1].components, [hotstep_cover::ENGINE]);
+        assert!(!serde_json::to_string(&report).unwrap().contains("private-canary"));
     }
 }
 
@@ -54,6 +319,7 @@ pub(super) async fn submit_minimax(
 }
 
 struct Replay {
+    profile: &'static native_minimax::Profile,
     body: Value,
     runtime: Value,
     derived: Value,
@@ -70,15 +336,15 @@ pub(super) async fn replay(
         refuse_trashed(&song)?;
     }
     request.song_id = Some(song.id.clone());
-    let (profile, render, replay) = replay_inputs(&song, request)
+    let (render, replay) = replay_inputs(&song, request)
         .map_err(|error| api_error(StatusCode::BAD_REQUEST, error.to_string()))?;
-    Ok(submit(state, render, profile, attempt, Some(replay)).await)
+    Ok(submit(state, render, replay.profile.id.to_owned(), attempt, Some(replay)).await)
 }
 
 fn replay_inputs(
     song: &library::Song,
     request: ReplayMusicJobRequest,
-) -> anyhow::Result<(String, CreateMusicJobRequest, Replay)> {
+) -> anyhow::Result<(CreateMusicJobRequest, Replay)> {
     anyhow::ensure!(
         song.engine_id == native_minimax::ENGINE_ID,
         "This song is not a native MiniMax take"
@@ -96,7 +362,7 @@ fn replay_inputs(
         .as_ref()
         .filter(|value| value.is_object())
         .context("The MiniMax song has no stored replay request")?;
-    let profile = native_minimax::saved_profile(song.profile_id.as_deref(), saved)?.to_owned();
+    let (profile, files) = native_minimax::replay_models(song.profile_id.as_deref(), saved)?;
     let codes = saved["audio_codes"]
         .as_str()
         .or_else(|| song.audio_codes.as_ref().and_then(Value::as_str))
@@ -144,6 +410,7 @@ fn replay_inputs(
         .as_f64()
         .or_else(|| song.generation_settings["duration_seconds"].as_f64());
     let mut body = serde_json::json!({"caption":caption,"lyrics":lyrics,"steps":steps,"seed":seed,"audio_codes":codes});
+    native_minimax::write_model_files(&mut body, files);
     if let Some(duration) = duration.filter(|value| *value > 0.0) {
         body["duration"] = Value::from(duration);
     }
@@ -155,7 +422,7 @@ fn replay_inputs(
     let render = CreateMusicJobRequest {
         music_source: Some(MusicSource::Native {
             engine: native_minimax::ENGINE_ID.into(),
-            model: profile.clone(),
+            model: profile.id.to_owned(),
         }),
         client_ref: request.client_ref.clone(),
         title: request
@@ -189,9 +456,9 @@ fn replay_inputs(
         }),
     );
     Ok((
-        profile,
         render,
         Replay {
+            profile,
             body,
             runtime: song.generation_settings["native_runtime"].clone(),
             derived,
@@ -244,16 +511,33 @@ async fn submit(
             "Studio data folder is unavailable.".into(),
         );
     };
-    let (installation, runtime) = match native_minimax::Runtime::resolve_installation(
-        &root,
-        replay.as_ref().map(|replay| &replay.runtime),
-        engine_catalogue::install::Probe::Sha256,
-    )
-    .await
-    {
-        Ok(resolved) => resolved,
-        Err(error) => return reject(StatusCode::SERVICE_UNAVAILABLE, format!("{error:#}")),
+    let profile_model = match &replay {
+        Some(replay) => replay.profile,
+        None => match native_minimax::profile(&profile) {
+            Ok(profile) => profile,
+            Err(error) => return reject(StatusCode::SERVICE_UNAVAILABLE, format!("{error:#}")),
+        },
     };
+    let body = match &replay {
+        Some(replay) => replay.body.clone(),
+        None => match native_minimax::request_body(profile_model, &native_minimax::SongRequest {
+            caption: &request.style,
+            lyrics: &request.lyrics,
+            duration_seconds: request.duration_seconds,
+            steps: request.steps,
+            seed: request.seed,
+            lm_seed: request.lm_seed,
+            sampling: request.minimax.clone().unwrap_or_default(),
+        }) {
+            Ok(body) => body,
+            Err(error) => return reject(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        },
+    };
+    let files = match native_minimax::model_files(&body) {
+        Ok(files) => files.map(str::to_owned),
+        Err(error) => return reject(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    };
+    let installation = native_minimax::Runtime::resolve_installation(&root);
     let adapters = request
         .minimax
         .as_ref()
@@ -293,26 +577,23 @@ async fn submit(
     evict_kept_models(&state, "before MiniMax generation").await;
     let client = match state
         .minimax
-        .start_selected(&profile, &root, installation)
+        .start_selected(profile_model, &root, installation, replay.as_ref().map(|_| files.clone()))
         .await
     {
         Ok(client) => client,
         Err(error) => return reject(StatusCode::SERVICE_UNAVAILABLE, format!("{error:#}")),
     };
-    let input = native_minimax::SongRequest {
-        caption: &request.style,
-        lyrics: &request.lyrics,
-        duration_seconds: request.duration_seconds,
-        steps: request.steps,
-        seed: request.seed,
-        lm_seed: request.lm_seed,
-        sampling: request.minimax.clone().unwrap_or_default(),
-    };
-    let submitted = match &replay {
-        Some(replay) => client.submit_replay(&profile, replay.body.clone()).await,
-        None => client.submit(&profile, &input).await,
-    };
-    let remote = match submitted {
+    if replay.is_none() {
+        match client.tokenize(&request.style, &request.lyrics).await {
+            Ok(tokens) if tokens > prompt_check::MAX_PROMPT_TOKENS => {
+                return (StatusCode::BAD_REQUEST, Json(failed_request_job(request.clone(), engine.into(), prompt_check::too_long_message(tokens))));
+            }
+            Ok(_) => {}
+            // the engine enforces the same budget at submit; only the message a person can act on is lost
+            Err(error) => studio_log!("[ERROR] the MiniMax prompt length was not counted before submitting: {error:#}"),
+        }
+    }
+    let remote = match client.submit(&profile, body).await {
         Ok(id) => id,
         Err(error) => return reject(StatusCode::BAD_REQUEST, format!("{error:#}")),
     };
@@ -320,9 +601,6 @@ async fn submit(
         "duration_seconds":request.duration_seconds.unwrap_or(60.0), "seed":request.seed, "lm_seed":request.lm_seed,
         "output_format":format, "fade_in":request.fade_in.unwrap_or(0.0).max(0.0),
         "fade_out":request.fade_out.unwrap_or(0.0).max(0.0)});
-    if let Some(runtime) = runtime {
-        settings["native_runtime"] = serde_json::json!(runtime);
-    }
     if let Some(sampling) = &request.minimax {
         if let Value::Object(parameters) = serde_json::json!(sampling) {
             settings
@@ -331,6 +609,7 @@ async fn submit(
                 .extend(parameters);
         }
     }
+    native_minimax::write_model_files(&mut settings, files.each_ref().map(String::as_str));
     if format == "mp3" {
         settings["mp3_bitrate"] = Value::from(audio_post::encode::mp3_bitrate(
             request.mp3_bitrate.unwrap_or(DEFAULT_MP3_KBPS),
@@ -353,12 +632,7 @@ async fn submit(
         generation_settings: settings,
         song: None,
         songs: vec![],
-        message: if replay.is_some() {
-            "Submitted MiniMax replay with saved audio codes."
-        } else {
-            "Submitted to MiniMax."
-        }
-        .into(),
+        message: String::new(),
         code: None,
         params: None,
         playlist_id: request.playlist_id.clone(),
@@ -465,8 +739,8 @@ async fn watch(
                     "running" => {
                         if let Some(active) = state.jobs.write().await.get_mut(&job.id) {
                             active.status = MusicJobStatus::Running;
-                            active.phase = MusicJobPhase::Running;
-                            active.message = "MiniMax is generating music.".into();
+                            active.phase = MusicJobPhase::Synthesizing;
+                            active.message.clear();
                         }
                     }
                     other => anyhow::bail!("MiniMax job {remote} reported {other}"),
@@ -503,6 +777,7 @@ async fn watch(
         .context("MiniMax result has no audio codes")?
         .clone();
     let mut settings = job.generation_settings.clone();
+    native_minimax::write_model_files(&mut replay, native_minimax::model_files(&settings)?);
     for (key, value) in replay
         .as_object()
         .context("MiniMax replay settings are missing")?
@@ -666,8 +941,8 @@ mod tests {
         })).unwrap();
         let request: ReplayMusicJobRequest =
             serde_json::from_value(serde_json::json!({"song_id":"original"})).unwrap();
-        let (profile, render, original) = replay_inputs(&song, request.clone()).unwrap();
-        let (_, rerender, changed) = replay_inputs(
+        let (render, original) = replay_inputs(&song, request.clone()).unwrap();
+        let (rerender, changed) = replay_inputs(
             &song,
             ReplayMusicJobRequest {
                 seed: Some(43),
@@ -676,7 +951,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(profile, "minimal");
+        assert_eq!(original.profile.id, "minimal");
         assert_eq!(render.seed, Some(42));
         assert_eq!(rerender.seed, Some(43));
         assert_eq!(original.body["seed"], 42);
@@ -695,6 +970,9 @@ mod tests {
         assert_eq!(rerender.output_format.as_deref(), Some("flac"));
         assert_eq!(rerender.fade_out, Some(0.25));
         assert_eq!(song.replay_request.as_ref().unwrap()["seed"], 42);
+        for field in native_minimax::PROFILE_FILE_FIELDS {
+            assert!(original.body[field].as_str().is_some());
+        }
 
         // Legacy takes may store the step count only in generation_settings.
         song.generation_settings["steps"] = serde_json::json!(12);
@@ -704,10 +982,10 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("steps");
-        let (_, render, replay) = replay_inputs(&song, request.clone()).unwrap();
+        let (render, replay) = replay_inputs(&song, request.clone()).unwrap();
         assert_eq!(render.steps, Some(12));
         assert_eq!(replay.body["steps"], 12);
-        let (_, _, replay) = replay_inputs(
+        let (_, replay) = replay_inputs(
             &song,
             ReplayMusicJobRequest {
                 steps: Some(8),
@@ -716,5 +994,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(replay.body["steps"], 8);
+    }
+
+    #[test]
+    fn minimax_replay_retains_five_saved_overrides_and_rejects_an_incomplete_set() {
+        let files = native_minimax::ROLES.map(|role| format!("custom-{role}.gguf"));
+        let mut saved = serde_json::json!({"audio_codes":"1,2,3", "seed":42});
+        native_minimax::write_model_files(&mut saved, files.each_ref().map(String::as_str));
+        let mut song: library::Song = serde_json::from_value(serde_json::json!({
+            "id":"original", "title":"Original", "audio_path":"original.wav",
+            "caption":"folk", "lyrics":"verse", "source":"local_generation",
+            "engine_id":native_minimax::ENGINE_ID, "profile_id":"minimal", "metadata":{},
+            "generation_settings":{}, "created_at":"0", "updated_at":"0", "replay_request":saved,
+        })).unwrap();
+        let request: ReplayMusicJobRequest =
+            serde_json::from_value(serde_json::json!({"song_id":"original"})).unwrap();
+        let (_, replay) = replay_inputs(&song, request.clone()).unwrap();
+        assert_eq!(replay.profile.id, "minimal");
+        assert_eq!(native_minimax::model_files(&replay.body).unwrap(), files.each_ref().map(String::as_str));
+
+        let mut unsafe_file = song.replay_request.take().unwrap();
+        unsafe_file["dit_model"] = serde_json::json!("../other.gguf");
+        song.replay_request = Some(unsafe_file);
+        assert!(replay_inputs(&song, request.clone()).err().unwrap().to_string().contains("dit_model"));
+        song.replay_request.as_mut().unwrap().as_object_mut().unwrap().remove("dit_model");
+        assert!(replay_inputs(&song, request).err().unwrap().to_string().contains("dit_model"));
     }
 }

@@ -3,6 +3,13 @@ import { MAIN_STYLES } from '../data/genres';
 import { GENRE_GLOSSES, STYLE_GLOSSES, STYLE_SUGGESTIONS, genreGloss, styleSuggestions } from './styleSuggestions';
 
 describe('style suggestions', () => {
+  it('offers Chinese instrument names without translating the engine prompt', () => {
+    const choices = styleSuggestions('zh', MAIN_STYLES);
+    for (const [value, label] of [["dizi","笛子"],["erhu","二胡"],["guqin","古琴"],["guzheng","古筝"],["hulusi","葫芦丝"],["sheng","笙"],["suona","唢呐"],["xiao","箫"],["yangqin","扬琴"]]) {
+      expect(choices.filter(item => item.label === label)).toEqual([{ value, label }]);
+    }
+  });
+
   it('are style phrases, not tempos, weights, sentence fragments or the genres', () => {
     expect(STYLE_SUGGESTIONS.length).toBeGreaterThanOrEqual(398);
     expect(new Set(STYLE_SUGGESTIONS.map(phrase => phrase.toLowerCase())).size).toBe(STYLE_SUGGESTIONS.length);
@@ -16,7 +23,7 @@ describe('style suggestions', () => {
   });
 
   it('gloss every phrase of the list in each language that has a file, and nothing else', () => {
-    expect(Object.keys(STYLE_GLOSSES).sort()).toEqual(['ja', 'ko', 'pt', 'ru', 'zh']);
+    expect(Object.keys(STYLE_GLOSSES).sort()).toEqual(['hu', 'ja', 'ko', 'pt', 'ru', 'zh']);
     for (const [language, glosses] of Object.entries(STYLE_GLOSSES)) {
       expect([...glosses!.keys()], language).toEqual(STYLE_SUGGESTIONS);
       for (const [phrase, gloss] of glosses!) expect(gloss, `${language}: ${phrase}`).not.toBe('');
@@ -24,7 +31,7 @@ describe('style suggestions', () => {
   });
 
   it('gloss every genre of the studio in each language that has a file, and nothing else', () => {
-    expect(Object.keys(GENRE_GLOSSES).sort()).toEqual(['ja', 'ko', 'pt', 'ru', 'zh']);
+    expect(Object.keys(GENRE_GLOSSES).sort()).toEqual(['hu', 'ja', 'ko', 'pt', 'ru', 'zh']);
     for (const [language, glosses] of Object.entries(GENRE_GLOSSES)) {
       expect([...glosses!.keys()], language).toEqual(MAIN_STYLES);
       for (const [genre, gloss] of glosses!) expect(gloss, `${language}: ${genre}`).not.toBe('');

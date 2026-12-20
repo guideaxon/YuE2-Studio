@@ -16,10 +16,13 @@ export interface Song {
   isGenerating?: boolean;
   /** Why a generation ended without a song; the card stays until it is removed. */
   failure?: string;
+  failureDetail?: string;
   /** A failed song's reason code (`i18n/songErrors.ts`), for the action its card offers. */
   failureCode?: string;
   /** The engine job a generation's row follows. */
   jobId?: string;
+  /** The active job exposes a live preview; a completed song uses its library audio. */
+  streaming?: boolean;
   /** The playlist the song being made goes into. */
   playlistId?: string;
   /** The job that made a library song; its row becomes this song. */
@@ -38,10 +41,17 @@ export interface Song {
   audioUrl?: string;
   /** The thumbs-up, kept with the song in the library. */
   liked?: boolean;
+  rating?: number;
+  /** Recorded in the studio from the microphone: a voice, a hummed melody, a sample. */
+  recorded?: boolean;
+  /** A microphone take or an audio file the person added. */
+  fromPerson?: boolean;
   /** The person's own note on the song, kept in the library. */
   note?: string;
   /** When it was liked: the liked list is read from the latest. */
   likedAt?: Date;
+  likedAtRaw?: string;
+  reactionRevision?: string;
   isPublic?: boolean;
   likeCount?: number;
   viewCount?: number;
@@ -134,15 +144,24 @@ export interface YueHarmony {
 export type YueCot = 'full' | 'melody' | 'off';
 export type YueOutputFormat = 'flac' | 'mp3' | 'wav32';
 
-export type NativeMusicEngine = 'minimaxmusic-cpp' | 'acestep-cpp' | 'hotstep';
+export type NativeMusicEngine = 'minimaxmusic-cpp' | 'acestep-cpp' | 'hotstep' | 'acemusic-cpp' | 'recipe-v1';
 export type ProfileMusicEngine = NativeMusicEngine | 'audio.cpp';
-export type MusicEngine = 'local' | 'openrouter' | 'signed' | ProfileMusicEngine;
+export type MusicEngine = 'local' | 'openrouter' | ProfileMusicEngine;
+
+export interface YueArtistReference {
+  song_id: string;
+  start_seconds: number;
+  length_seconds: number;
+}
 
 /**
  * A YuE2 request as `/v1/music/jobs` accepts it. Field names are the engine's
  * own (`Yue2Request` in yue2.cpp); anything left out is the engine default.
  */
 export interface YueRequest {
+  parameters?: import('./services/musicRecipes').RecipeParameters;
+  /** Experimental native continuation, not a speaker embedding. */
+  artist_reference?: YueArtistReference;
   instrumental_only?: boolean;
   rvc_after?: import('./services/rvcQuick').RvcSelection;
   openrouter?: import('./services/nativeOpenRouter').OpenRouterMusicOptions;
@@ -213,6 +232,7 @@ export interface YueRequest {
 export interface NativeLibrarySong {
   id: string;
   title: string;
+  source?: string;
   audio_path?: string | null;
   caption: string;
   lyrics: string;
@@ -305,4 +325,4 @@ export interface UserProfile {
 }
 
 // Simplified views for ACE-Step UI
-export type View = 'create' | 'library' | 'tools' | 'adapters' | 'playlist' | 'search' | 'news';
+export type View = 'create' | 'library' | 'tools' | 'adapters' | 'voices' | 'playlist' | 'search' | 'news';

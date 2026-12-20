@@ -36,7 +36,18 @@ export function styleLint(text: string, hints: Record<StyleRule, string> = style
 }
 
 export type LyricSection = { tag: string; body: string };
-export const SECTION_PRESETS = ['Intro', 'Verse', 'Pre-Chorus', 'Chorus', 'Hook', 'Bridge', 'Refrain', 'Outro', 'Instrumental', 'Interlude'];
+export const SECTION_PRESETS = {
+  Intro: 'section_intro',
+  Verse: 'section_verse',
+  'Pre-Chorus': 'section_preChorus',
+  Chorus: 'section_chorus',
+  Hook: 'section_hook',
+  Bridge: 'section_bridge',
+  Refrain: 'section_refrain',
+  Outro: 'section_outro',
+  Instrumental: 'section_instrumental',
+  Interlude: 'section_interlude',
+} as const;
 const SECTION_CYCLE = ['Verse', 'Pre-Chorus', 'Chorus', 'Bridge', 'Outro', 'Intro'];
 export const STYLE_LANGUAGES = ['English', 'Russian', 'Chinese', 'Mandarin', 'Japanese', 'Korean', 'Spanish', 'French', 'German', 'Italian', 'Portuguese'];
 const TEMPO = /^(?:(\d{2,3})\s*bpm|bpm\s*(\d{2,3}))$/i;
@@ -166,4 +177,19 @@ export const sectionText = (sections: LyricSection[]) => sections.map(({ tag, bo
 export function writerInstruction(idea: string, language: string, lines: string, extra: string): string {
   return [idea.trim(), language.trim() && `Write the sung lyrics in ${language.trim()} and name that vocal language first in the style.`,
     lines && `Write exactly ${lines} sung lines in total, excluding section tags. Repeat the chorus where the song repeats it.`, extra.trim()].filter(Boolean).join('\n\n');
+}
+
+/** Continue numbered sections without rewriting the existing lyrics or filling gaps. */
+export function nextVerseTag(lyrics: string): string {
+  let highest = 0n;
+  let plain = false;
+  for (const match of lyrics.matchAll(/^[ \t]*\[verse(?:[ \t]+(\d+))?\][ \t]*\r?$/gim)) {
+    if (!match[1]) {
+      plain = true;
+      continue;
+    }
+    const number = BigInt(match[1]);
+    if (number > highest) highest = number;
+  }
+  return plain && highest === 0n ? '[Verse]' : `[Verse ${highest + 1n}]`;
 }

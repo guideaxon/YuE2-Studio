@@ -3,9 +3,8 @@
     "createUpdaterArtifacts": false,
     "targets": ["deb", "appimage"],
     "resources": {
-      "../../distribution/channels/stable/bootstrap/root.json": "component-channel/root.json",
-      "../../distribution/channels/stable/bootstrap/url.txt": "component-channel/url.txt",
       "resources/yue2-cpp": "resources/yue2-cpp",
+      "resources/analysis-tools-linux": "resources/analysis-tools",
       "resources/music-midi": "resources/music-midi"
     },
     "icon": [
@@ -15,7 +14,7 @@
     ],
     "linux": {
       "deb": {
-        "depends": ["libvulkan1", "libgomp1", "libayatana-appindicator3-1", "ca-certificates"]
+        "depends": ["libvulkan1", "libgomp1", "libayatana-appindicator3-1", "ca-certificates", "libasound2 | libasound2t64"]
       }
     }
   }

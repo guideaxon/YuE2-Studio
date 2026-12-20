@@ -4,7 +4,217 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { describe, expect, it, vi } from 'vitest';
 import { I18nProvider } from '../context/I18nContext';
 import type { Song, YueJob, YueRequest } from '../types';
-import { useGenerations, followsLocalProgress, keepingDeleted, rowsFor, rowTaken, stillWaiting } from './generations';
+import { useGenerations, followsLocalProgress, keepingDeleted, pendingNotes, rowsFor, rowTaken, stillWaiting } from './generations';
+import { librarySongsNow, queryClient, updateLibraryPlaylists, updateLibrarySongs } from './studioQueries';
+
+it('recovers a paid track without a second generation or duplicate library row', async () => {
+  const root = createRoot(document.createElement('div'));
+  const id = 'openrouter-aaa';
+  const song = { id: 'aaa', title: 'Saved', caption: '', lyrics: '', created_at: '2026-01-01T00:00:00Z', metadata: { job_id: id }, engine_id: 'openrouter' };
+  const notify = vi.fn();
+  const request = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === '/v1/music/jobs/' + id + '/recover' && init?.method === 'POST') {
+      return Response.json({ id, status: 'completed', song: { id: song.id, audio_url: '', song } });
+    }
+    return Response.json([]);
+  });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('fetch', request);
+  let studio!: ReturnType<typeof useGenerations>;
+  function Editor() {
+    studio = useGenerations({ enabled: false, notify, onFinished: () => {} });
+    return null;
+  }
+  try {
+    await act(async () => root.render(createElement(QueryClientProvider, { client: queryClient },
+      createElement(I18nProvider, { children: createElement(Editor) }))));
+    await act(async () => studio.paidAction('ended_' + id, 'recover'));
+    await act(async () => studio.paidAction('ended_' + id, 'recover'));
+    expect(request.mock.calls.filter(([, init]) => init?.method === 'POST').map(([url]) => url))
+      .toEqual(['/v1/music/jobs/openrouter-aaa/recover', '/v1/music/jobs/openrouter-aaa/recover']);
+    expect(librarySongsNow()?.map(entry => entry.id)).toEqual(['aaa']);
+  } finally {
+    act(() => root.unmount());
+    queryClient.clear();
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each([
+  { name: 'a single track handed over early', language: 'ru', count: 1, earlyCounts: [1], notices: ['Трек готов'] },
+  { name: 'a single requested track handed over at completion', language: 'ru', count: 1, asked: 1, earlyCounts: [], notices: ['Трек готов'] },
+  { name: 'two tracks handed over across polls', language: 'ru', count: 2, earlyCounts: [1], notices: ['Трек готов', '2 трека готовы'] },
+  { name: 'three tracks handed over across polls', language: 'ru', count: 3, earlyCounts: [1, 2], notices: ['Трек готов', '3 трека готовы'] },
+  { name: 'five tracks handed over across polls', language: 'ru', count: 5, earlyCounts: [1, 2, 3], notices: ['Трек готов', '5 треков готовы'] },
+  { name: 'twenty-one tracks handed over at completion', language: 'ru', count: 21, earlyCounts: [], notices: ['21 трек готов'] },
+  { name: 'three tracks in English', language: 'en', count: 3, earlyCounts: [1], notices: ['Track ready', '3 tracks ready'] },
+  { name: 'three tracks in Portuguese', language: 'pt', count: 3, earlyCounts: [1], notices: ['Faixa pronta', '3 faixas prontas'] },
+  { name: 'three tracks in Chinese', language: 'zh', count: 3, earlyCounts: [1], notices: ['曲目已完成', '3 首曲目已完成'] },
+  { name: 'three tracks in Japanese', language: 'ja', count: 3, earlyCounts: [1], notices: ['トラック完成', '3 トラック完成'] },
+  { name: 'three tracks in Korean', language: 'ko', count: 3, earlyCounts: [1], notices: ['트랙 완료', '3개 트랙 완료'] },
+  { name: 'four of four tracks', language: 'en', count: 4, earlyCounts: [], notices: ['4 tracks ready'] },
+  { name: 'two of four tracks after memory clamping', language: 'en', count: 2, asked: 4, duplicate: true, earlyCounts: [], notices: ['2 tracks ready (2/4)'], noticeType: 'info' },
+  { name: 'two of four without restoring the deleted early take', language: 'en', count: 2, asked: 4, removeEarly: true, earlyCounts: [1], notices: ['Track ready', '2 tracks ready (2/4)'], noticeType: 'info' },
+  { name: 'none of four tracks', language: 'en', count: 0, planned: 4, earlyCounts: [], notices: ['Generation failed. Please try again.'], noticeType: 'error' },
+  { name: 'one terminal track alongside a failed batch', language: 'en', count: 1, planned: 4, failed: true, earlyCounts: [], notices: ['Generation failed. Please try again.'], noticeType: 'error' },
+  { name: 'three tracks of the local engine', language: 'en', count: 3, earlyCounts: [1], notices: ['Track ready', '3 tracks ready'], engine: 'yue2-cpp' },
+  { name: 'a single track of the local engine handed over early', language: 'en', count: 1, earlyCounts: [1], notices: ['Track ready'], engine: 'yue2-cpp' },
+] satisfies { name: string; language: string; count: number; earlyCounts: number[]; notices: string[]; engine?: string;
+  asked?: number; planned?: number; duplicate?: boolean; removeEarly?: boolean; failed?: boolean; noticeType?: 'info' | 'error' }[])('announces readiness for $name', async ({ language, count, earlyCounts, notices, ...rest }) => {
+  const engine = 'engine' in rest ? rest.engine : 'openrouter';
+  const failed = 'failed' in rest && rest.failed;
+  const removeEarly = 'removeEarly' in rest && rest.removeEarly;
+  vi.stubGlobal('EventSource', class { onmessage = null; close() {} });
+  const root = createRoot(document.createElement('div'));
+  const notify = vi.fn();
+  const onFinished = vi.fn();
+  const onCompleted = vi.fn();
+  const job: YueJob = {
+    id: 'ready-job', engine_id: engine, submitted_at: 1, status: 'running', phase: 'running',
+    message: '', style: '', lyrics: '', duration_seconds: 12,
+    generation_settings: { lm_batch_size: 'planned' in rest ? rest.planned : count },
+    tracks_asked: 'asked' in rest ? rest.asked : undefined,
+    playlist_id: removeEarly ? 'batch-playlist' : undefined,
+  };
+  const tracks = Array.from({ length: count }, (_, index) => {
+    const id = `track-${index + 1}`;
+    return {
+      id, audio_url: '', song: {
+        id, title: id, caption: '', lyrics: '', created_at: '2026-01-01T00:00:00Z', metadata: { job_id: job.id }, engine_id: 'yue2',
+      },
+    };
+  });
+  let listed = [job];
+  const noteWrites: string[] = [];
+  vi.stubGlobal('fetch', async (path: string) => {
+    if (path.endsWith('/note')) {
+      noteWrites.push(path);
+      return Response.json({ ...tracks[1].song, note: 'keep' });
+    }
+    if (path === '/v1/music/jobs') return Response.json(listed);
+    if (path === `/v1/music/jobs/${job.id}`) return Response.json({
+      ...job, status: failed ? 'failed' : 'completed',
+      songs: 'duplicate' in rest && rest.duplicate ? [...tracks, tracks[0]] : tracks,
+    });
+    return Response.json([]);
+  });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const previousLanguage = localStorage.getItem('language');
+  localStorage.setItem('language', language);
+
+  function Editor() {
+    useGenerations({ enabled: true, notify, onFinished, onCompleted });
+    return null;
+  }
+
+  const refetchJobs = () => act(async () => {
+    await queryClient.refetchQueries({ queryKey: ['music', 'jobs'], exact: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+
+  try {
+    const playlistsKey = ['library', 'playlists'];
+    if (removeEarly) queryClient.setQueryData(playlistsKey, [{ id: 'batch-playlist', songIds: [] }]);
+    await act(async () => root.render(createElement(QueryClientProvider, { client: queryClient },
+      createElement(I18nProvider, { children: createElement(Editor) }))));
+    await refetchJobs();
+    expect(notify).not.toHaveBeenCalled();
+
+    for (const earlyCount of earlyCounts) {
+      const made = tracks.slice(0, earlyCount);
+      listed = [{ ...job, songs: made }];
+      await refetchJobs();
+      expect(librarySongsNow()?.map(song => song.id)).toEqual(made.map(track => track.id).reverse());
+      expect(notify.mock.calls).toEqual([[notices[0], 'success']]);
+      expect(onFinished).not.toHaveBeenCalled();
+    }
+
+    if (removeEarly) await act(async () => {
+      for (const id of rowsFor(`restored_${job.id}`, 4)) pendingNotes.set(id, 'keep');
+      updateLibrarySongs(songs => songs.filter(song => song.id !== tracks[0].id));
+      updateLibraryPlaylists(lists => lists.map(list => ({ ...list, songIds: [] })));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    const kept = removeEarly ? tracks.slice(1) : tracks;
+    listed = [];
+    await refetchJobs();
+    await refetchJobs();
+    expect(onFinished).toHaveBeenCalledTimes(count > 0 && !failed ? 1 : 0);
+    expect(new Set((librarySongsNow() ?? []).map(song => song.id))).toEqual(new Set(kept.map(track => track.id)));
+    expect(librarySongsNow() ?? []).toHaveLength(kept.length);
+    expect(notify.mock.calls).toEqual(notices.map((message, index) => [
+      message, index === notices.length - 1 && 'noticeType' in rest ? rest.noticeType : 'success',
+    ]));
+    if (removeEarly) {
+      expect(noteWrites).toEqual([`/v1/library/songs/${tracks[1].id}/note`]);
+      expect(queryClient.getQueryData(playlistsKey)).toEqual([{ id: 'batch-playlist', songIds: [tracks[1].id] }]);
+      expect(onFinished.mock.calls[0][1].map((song: Song) => song.id)).toEqual([tracks[1].id]);
+      expect(onCompleted.mock.calls[0][1].map((song: Song) => song.id)).toEqual([tracks[1].id]);
+    }
+  } finally {
+    act(() => root.unmount());
+    if (removeEarly) for (const id of rowsFor(`restored_${job.id}`, 4)) pendingNotes.delete(id);
+    queryClient.clear();
+    if (previousLanguage === null) localStorage.removeItem('language');
+    else localStorage.setItem('language', previousLanguage);
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each(['failed', 'cancelled'] as const)('announces an early track again when a job that ended as %s comes back', async ended => {
+  vi.stubGlobal('EventSource', class { onmessage = null; close() {} });
+  const root = createRoot(document.createElement('div'));
+  const notify = vi.fn();
+  const job: YueJob = {
+    id: 'ended-job', engine_id: 'openrouter', submitted_at: 1, status: 'running', phase: 'running',
+    message: '', style: '', lyrics: '', duration_seconds: 12, generation_settings: {},
+  };
+  const track = (id: string) => ({
+    id, audio_url: '', song: { id, title: id, caption: '', lyrics: '', created_at: '2026-01-01T00:00:00Z', metadata: { job_id: job.id }, engine_id: 'yue2' },
+  });
+  let listed: YueJob[] = [{ ...job, songs: [track('first')] }];
+  vi.stubGlobal('fetch', async (path: string) => {
+    if (path === '/v1/music/jobs') return Response.json(listed);
+    if (path === `/v1/music/jobs/${job.id}`) return Response.json({
+      ...job, status: ended, songs: [track('first'), track('last-result'), track('last-result')],
+    });
+    return Response.json([]);
+  });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const previousLanguage = localStorage.getItem('language');
+  localStorage.setItem('language', 'en');
+  function Editor() {
+    useGenerations({ enabled: true, notify, onFinished: () => {} });
+    return null;
+  }
+  const refetchJobs = () => act(async () => {
+    await queryClient.refetchQueries({ queryKey: ['music', 'jobs'], exact: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  try {
+    await act(async () => root.render(createElement(QueryClientProvider, { client: queryClient },
+      createElement(I18nProvider, { children: createElement(Editor) }))));
+    await refetchJobs();
+    expect(notify.mock.calls).toEqual([['Track ready', 'success']]);
+
+    listed = [];
+    await refetchJobs();
+    await refetchJobs();
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(librarySongsNow()?.map(song => song.id)).toEqual(['last-result', 'first']);
+
+    listed = [{ ...job, songs: [track('second')] }];
+    await refetchJobs();
+    expect(notify.mock.calls.filter(call => call[0] === 'Track ready')).toHaveLength(2);
+    expect(librarySongsNow()?.map(song => song.id)).toEqual(['second', 'last-result', 'first']);
+  } finally {
+    act(() => root.unmount());
+    queryClient.clear();
+    if (previousLanguage === null) localStorage.removeItem('language');
+    else localStorage.setItem('language', previousLanguage);
+    vi.unstubAllGlobals();
+  }
+});
 
 it.each([
   { accepted: true, engine: 'openrouter', source: { kind: 'openrouter', model: 'test/music' } },
@@ -73,15 +283,50 @@ it('shows the stages of the polled audio.cpp job on the same card', async () => 
     expect(studio.songs[0]).toMatchObject({
       id: 'restored_audio-cpp-test', isGenerating: true, stage: 'stageStartingTrack',
     });
+    expect(studio.songs[0].streaming).toBeFalsy();
+    job.generation_settings = { recipe: { title: 'Night Singer' }, parameters: { stream: true } };
     for (const [phase, stage] of [['synthesizing', 'stageGeneratingTrack'], ['encoding', 'stageEncodingTrack']]) {
       job.phase = phase;
       await act(async () => {
         await client.refetchQueries({ queryKey: ['music', 'jobs'], exact: true });
         await new Promise(resolve => setTimeout(resolve, 0));
       });
-      expect(studio.songs[0]).toMatchObject({ id: 'restored_audio-cpp-test', isGenerating: true, stage });
+      expect(studio.songs[0]).toMatchObject({ id: 'restored_audio-cpp-test', isGenerating: true, streaming: true, stage });
       expect(studio.songs[0].progress).toBeUndefined();
     }
+  } finally {
+    act(() => root.unmount());
+    client.clear();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('names the stages of a native ACE-Step job in the window language, not the service text', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const root = createRoot(document.createElement('div'));
+  const job: YueJob = {
+    id: 'ace-test', engine_id: 'acestep-cpp', submitted_at: 1,
+    status: 'running', phase: 'preparing', message: '',
+    style: 'folk', lyrics: '', duration_seconds: 12, generation_settings: {},
+  };
+  vi.stubGlobal('fetch', async (path: string) => Response.json(path === '/v1/music/jobs' ? [job] : []));
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  let studio!: ReturnType<typeof useGenerations>;
+  function Editor() {
+    studio = useGenerations({ enabled: true, notify: vi.fn(), onFinished: () => {} });
+    return null;
+  }
+  try {
+    await act(async () => root.render(createElement(QueryClientProvider, { client },
+      createElement(I18nProvider, { children: createElement(Editor) }))));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(studio.songs[0]).toMatchObject({ stage: 'stagePlanningTrack', stageDetail: undefined });
+    job.phase = 'synthesizing';
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ['music', 'jobs'], exact: true });
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    expect(studio.songs[0]).toMatchObject({ stage: 'stageRenderingTrack', stageDetail: undefined });
   } finally {
     act(() => root.unmount());
     client.clear();
@@ -212,18 +457,21 @@ it('updates two jobs independently and keeps an in-flight stop out of the YuE2 l
     await act(async () => root.render(createElement(QueryClientProvider, { client },
       createElement(I18nProvider, { children: createElement(Editor) }))));
     await act(async () => { await client.refetchQueries({ queryKey: ['music', 'jobs'] }); await new Promise(resolve => setTimeout(resolve, 10)); });
-    expect(row(other.id)).toMatchObject({ stage: 'stageWaitingInQueue', stageDetail: 'Waiting for HOT-Step' });
+    expect(row(other.id)).toMatchObject({ stage: 'stageWaitingInQueue' });
+    expect(row(other.id)?.stageDetail).toBeUndefined();
     expect(sources).toHaveLength(1);
     act(() => sources[0].onmessage?.({ data: JSON.stringify({ stage: 'semantic', fraction: .4, detail: '4/10' }) }));
     expect(row(native.id)).toMatchObject({ progress: .4, stageDetail: '4/10' });
-    expect(row(other.id)).toMatchObject({ stage: 'stageWaitingInQueue', progress: undefined });
+    expect(row(other.id)).toMatchObject({ stage: 'stageWaitingInQueue' });
+    expect(row(other.id)?.progress).toBeUndefined();
 
     listed = [{ ...other, status: 'running', message: 'HOT-Step is rendering' }, native];
     await act(async () => { await client.refetchQueries({ queryKey: ['music', 'jobs'] }); await new Promise(resolve => setTimeout(resolve, 10)); });
-    expect(row(other.id)).toMatchObject({ stage: 'stageGeneratingTrack', stageDetail: 'HOT-Step is rendering', progress: undefined });
+    expect(row(other.id)).toMatchObject({ stage: 'stageGeneratingTrack' });
+    expect(row(other.id)?.stageDetail).toBeUndefined();
 
     await act(async () => studio.cancel(other.id));
-    expect(row(other.id)).toMatchObject({ isGenerating: true, stageDetail: 'Stopping HOT-Step' });
+    expect(row(other.id)).toMatchObject({ isGenerating: true, stage: 'stageStopping' });
     stop = { ...stop, status: 'cancelled' };
     await act(async () => studio.cancel(other.id));
     expect(row(other.id)).toMatchObject({ isGenerating: false, stage: 'cancelled', stageDetail: undefined });

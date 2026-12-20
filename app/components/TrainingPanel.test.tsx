@@ -3,10 +3,122 @@ import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { expect, it, vi } from 'vitest';
 import { TrainingPanel } from './TrainingPanel';
+import { MUSIC_CATALOGUE_CHANGED } from '../services/nativeMusicProfiles';
 
 vi.mock('../context/I18nContext', () => ({
-  useI18n: () => ({ t: (key: string) => key, songCount: String }),
+  useI18n: () => ({ t: (key: string) => key, songCount: String, language: 'en' }),
 }));
+
+const field = (host: HTMLElement, label: string) => host.querySelector<HTMLInputElement>(`input[role="combobox"][aria-label="${label}"]`);
+const pick = async (host: HTMLElement, label: string, option: string) => {
+  await act(async () => field(host, label)!.click());
+  await act(async () => [...document.querySelectorAll<HTMLElement>(`[role="listbox"][aria-label="${label}"] [role="option"]`)].find(node => node.textContent === option)!.click());
+};
+
+it('keeps at least one matching Flash song for training without changing the requested holdout', async () => {
+  let changed = false;
+  const state = {
+    flash_limits: { max_seconds: 600, frames_per_second: 25, dit_min_frames: 8 },
+    pack: [], card_trains: true, flash_trainer_ready: true, listen: { ready: true }, runs: [],
+    recipe_defaults: {}, recipe_fields: [],
+    datasets: [{ id: 'qa', name: 'Three songs', items: ['pop', 'rock', 'pop'].map((style, i) => ({
+      id: String(i), source: i + '.wav', title: style, style, seconds: 120, lyrics: 'Sing', lyrics_state: 'done', style_state: 'done',
+    })) }],
+  };
+  vi.stubGlobal('fetch', async (url: string) => Response.json(url === '/v1/training' ? state : {
+    engine: 'hotstep', profiles: changed
+      ? [{ id: 'bf16', label: 'BF16', ready: true, recipe: { trainer: 'flash-lm-train' } }]
+      : ['q4', 'q8'].map(id => ({ id, label: id.toUpperCase(), ready: true, recipe: { trainer: 'flash-lm-train', dit_adapter_format: 'flash-dit-lora-v1' } })),
+  }));
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const button = (text: string) => [...host.querySelectorAll('button')].find(node => node.textContent?.includes(text))!;
+  const enter = async (input: HTMLInputElement, value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  try {
+    await act(async () => root.render(<TrainingPanel />));
+    await act(async () => button('Three songs').click());
+    await act(async () => button('2 · trainingStepTrain').click());
+    await pick(host, 'Training engine', 'ACE Music V1 Flash · HOT-Step');
+    await pick(host, 'ACE Music V1 Flash · HOT-Step', 'Q8');
+    const holdout = host.querySelector<HTMLInputElement>('form input[aria-invalid="true"]')!;
+    expect(holdout.value).toBe('3');
+    expect(holdout.max).toBe('2');
+    expect(host.textContent).toContain('Leave at least one matching song');
+    await act(async () => host.querySelector<HTMLInputElement>('form input[type="checkbox"]')!.click());
+    expect(button('trainingStart').disabled).toBe(true);
+    await enter(holdout, '');
+    expect(host.textContent).not.toContain('NaN');
+    expect(button('trainingStart').disabled).toBe(true);
+    await enter(holdout, '2');
+    expect(button('trainingStart').disabled).toBe(false);
+    await enter(host.querySelector<HTMLInputElement>('form details input:not([type])')!, 'pop');
+    expect(holdout.max).toBe('1');
+    expect(holdout.value).toBe('2');
+    expect(button('trainingStart').disabled).toBe(true);
+    await pick(host, 'LoRA target', 'DiT');
+    expect(host.textContent).toContain('Gradient accumulation');
+    expect(host.textContent).not.toContain('Held out');
+    expect(button('trainingStart').disabled).toBe(true);
+    await enter(host.querySelector<HTMLInputElement>('form details input:not([type])')!, 'rock');
+    await act(async () => host.querySelector<HTMLInputElement>('form input[type="checkbox"]')!.click());
+    expect(button('trainingStart').disabled).toBe(false);
+    await act(async () => { window.dispatchEvent(new Event(MUSIC_CATALOGUE_CHANGED)); });
+    expect(host.querySelector<HTMLInputElement>('form input[type="checkbox"]')!.checked).toBe(false);
+    expect(button('trainingStart').disabled).toBe(true);
+    changed = true;
+    await act(async () => { window.dispatchEvent(new Event(MUSIC_CATALOGUE_CHANGED)); });
+    expect(field(host, 'ACE Music V1 Flash · HOT-Step')?.value).toBe('BF16');
+    expect(host.textContent).not.toContain('Gradient accumulation');
+    expect(host.textContent).toContain('Held out');
+    expect(button('trainingStart').disabled).toBe(true);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('shows a failed preparation download and retries that job', async () => {
+  const error = 'download the speech recogniser: Hugging Face is unreachable';
+  const state = {
+    pack: [], pack_ready: true, listen: { ready: true }, runs: [], recipe_defaults: {}, recipe_fields: [],
+    datasets: [{ id: 'set', name: 'Test songs', items: [{
+      id: 'track', source: 'track.wav', title: 'Track', seconds: 10, lyrics_state: 'wanted', style_state: 'wanted',
+    }] }],
+    prepare: {
+      dataset: 'set', finished: true, stages: [], pending: [], notices: [],
+      failures: [{ item: '', step: 'job', error }],
+    },
+  };
+  const retry = vi.fn();
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (url === '/v1/training/datasets/set/prepare') retry(JSON.parse(String(init?.body)));
+    return Response.json(url === '/v1/training' ? { ...state, prepare: retry.mock.calls.length ? null : state.prepare } : {});
+  });
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<TrainingPanel />));
+    const open = [...host.querySelectorAll('button')].find(button => button.textContent?.includes('Test songs'))!;
+    await act(async () => open.click());
+    const note = host.querySelector('[role="alert"]')!;
+    expect(note.textContent).toContain('trainingJob_job: trainingStatus_failed');
+    const details = [...note.querySelectorAll('button')].find(button => button.textContent === 'Details')!;
+    await act(async () => details.click());
+    expect(note.textContent).toContain(error);
+    const retryButton = [...note.querySelectorAll('button')].find(button => button.textContent === 'trainingRetrySong')!;
+    expect(retryButton.disabled).toBe(false);
+    await act(async () => retryButton.click());
+    expect(retry).toHaveBeenCalledWith({ lyrics: 'none', style: 'none', retry: true });
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
 
 it.each([false, true])('uses the selected recipe after revisiting songs (automatic start: %s)', async automatic => {
   const state = {
@@ -24,6 +136,7 @@ it.each([false, true])('uses the selected recipe after revisiting songs (automat
     return Response.json(url === '/v1/training' ? state : {});
   });
   const host = document.createElement('div');
+  document.body.append(host);
   const root = createRoot(host);
   const press = async (text: string) => {
     const target = Array.from(host.querySelectorAll('button')).find(button => button.textContent?.includes(text));
@@ -34,11 +147,7 @@ it.each([false, true])('uses the selected recipe after revisiting songs (automat
     await act(async () => root.render(<TrainingPanel />));
     await press('Test songs');
     await press('2 · trainingStepTrain');
-    const preset = host.querySelector<HTMLSelectElement>('select:has(option[value="fast"])')!;
-    await act(async () => {
-      preset.value = 'fast';
-      preset.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    await pick(host, 'trainingField_preset', 'trainingChoice_fast');
     await press('1 · trainingStepSongs');
     const recipe = { preset: 'fast', seed: 42 };
     if (automatic) {
@@ -47,23 +156,88 @@ it.each([false, true])('uses the selected recipe after revisiting songs (automat
       expect(requests.get('/v1/training/prepare/train-after')).toEqual({ train: { name: 'Test songs', recipe } });
     } else {
       await press('2 · trainingStepTrain');
-      expect(host.querySelector<HTMLSelectElement>('select:has(option[value="fast"])')?.value).toBe('fast');
+      expect(field(host, 'trainingField_preset')?.value).toBe('trainingChoice_fast');
       await press('trainingStart');
       expect(requests.get('/v1/training/runs')).toEqual({ dataset_id: 'set', name: 'Test songs', recipe });
     }
   } finally {
     await act(async () => root.unmount());
+    host.remove();
     vi.unstubAllGlobals();
   }
 });
 
-it('displays Burn training progress and keeps a saved checkpoint installable after Stop', async () => {
+it.each([false, true])('refreshes signed trainer settings without sending them to a legacy trainer (legacy: %s)', async legacy => {
+  const schema = {
+    schema: 1, id: 'joint-extra', revision: 'first',
+    fields: [{ key: 'capture_stats', kind: 'toggle', label: { en: 'Capture statistics' }, default: false }],
+  };
+  const trainers = [
+    { id: 'music-train-bundled', label: 'Bundled trainer', installed: true },
+    { id: 'catalogue-joint', label: 'Signed trainer', installed: false, recipe_schema: schema },
+  ];
+  const state = {
+    pack: [], pack_ready: true, card_trains: true, listen: { ready: true }, runs: [], trainers,
+    recipe_defaults: { preset: 'balanced', seed: 42 }, recipe_fields: [],
+    training_bases: [{ id: 'stock', label: 'Stock', installed: true }],
+    datasets: [{ id: 'set', name: 'Test songs', items: [{
+      id: 'track', source: 'track.wav', title: 'Track', seconds: 10, lyrics_state: 'done', style_state: 'done',
+    }] }],
+  };
+  const requests = new Map<string, unknown>();
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') requests.set(url, init.body ? JSON.parse(String(init.body)) : null);
+    if (url === '/v1/training/bases/stock/install?trainer_id=catalogue-joint') trainers[1].installed = true;
+    return Response.json(url === '/v1/training' ? state : {});
+  });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const toggle = () => host.querySelector<HTMLButtonElement>('[role="switch"][aria-label="Capture statistics"]');
+  const press = async (text: string) => {
+    const button = [...host.querySelectorAll('button')].find(node => node.textContent?.includes(text));
+    expect(button?.disabled).toBe(false);
+    await act(async () => button!.click());
+  };
+  try {
+    await act(async () => root.render(<TrainingPanel />));
+    await press('Test songs');
+    await press('2 · trainingStepTrain');
+    expect(toggle()).toBeNull();
+    await pick(host, 'trainingTrainer', 'Signed trainer');
+    await press('trainingDownload · Signed trainer');
+    expect(requests.has('/v1/training/bases/stock/install?trainer_id=catalogue-joint')).toBe(true);
+    expect(toggle()?.getAttribute('aria-checked')).toBe('false');
+    await act(async () => toggle()!.click());
+    expect(toggle()?.getAttribute('aria-checked')).toBe('true');
+    schema.revision = 'refreshed';
+    await act(async () => { window.dispatchEvent(new Event(MUSIC_CATALOGUE_CHANGED)); });
+    expect(toggle()?.getAttribute('aria-checked')).toBe('false');
+    await act(async () => toggle()!.click());
+    if (legacy) {
+      await pick(host, 'trainingTrainer', 'Bundled trainer');
+      expect(toggle()).toBeNull();
+    }
+    await press('trainingStart');
+    const extension = { schema: 1, id: 'joint-extra', revision: 'refreshed', values: { capture_stats: true } };
+    expect(requests.get('/v1/training/runs')).toEqual({
+      dataset_id: 'set', name: 'Test songs', base_id: 'stock', trainer_id: legacy ? 'music-train-bundled' : 'catalogue-joint',
+      recipe: { preset: 'balanced', seed: 42, ...(legacy ? {} : { extension }) },
+    });
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('displays Burn training progress and offers to retry the installation of a voice that was not installed after Stop', async () => {
   const run = {
     id: 'burn-run', engine: 'rvc-burn', dataset_id: 'voice-set', dataset_name: 'Isolated vocals',
     name: 'My voice', trigger: '', status: 'running', stage: 'rvc-burn', stages: ['rvc-burn'],
     recipe: { preset: 'rvc-burn', steps: 12 },
     steps: [{ step: 2, loss: 48.5 }], checkpoints: [], installed: [],
     rvc_best_checkpoint: { step: 1, mel: 48.5 }, rvc_checkpoint_ready: false, rvc_voice_id: null as string | null,
+    install_error: null as { code: string; error: string } | null,
   };
   const state = {
     pack: [], pack_ready: false, card_trains: true, listen: { ready: true }, recipe_defaults: {}, recipe_fields: [],
@@ -79,10 +253,12 @@ it('displays Burn training progress and keeps a saved checkpoint installable aft
         run.status = 'cancelled';
         run.stage = '';
         run.rvc_checkpoint_ready = true;
+        run.install_error = { code: 'voice_install_failed', error: 'disk is full' };
         return Response.json({ cancelled: true });
       }
       if (url.endsWith('/install')) {
         run.rvc_voice_id = 'installed-voice';
+        run.install_error = null;
         return Response.json({ id: run.rvc_voice_id });
       }
     }
@@ -106,53 +282,85 @@ it('displays Burn training progress and keeps a saved checkpoint installable aft
     expect(actions).toContain('/v1/training/runs/burn-run/cancel');
     expect(host.textContent).toContain('trainingStatus_cancelled');
     expect(host.textContent).toContain('Mel 48.500');
-    await press('Install voice');
+    expect(host.textContent).toContain('The voice is trained but was not installed: disk is full.');
+    await press('Retry the installation');
     expect(actions).toContain('/v1/training/rvc-burn/burn-run/install');
-    expect(button('Voice in catalogue')?.disabled).toBe(true);
+    expect(host.textContent).toContain('Voice “My voice” is ready');
+    expect(button('Retry the installation')).toBeUndefined();
   } finally {
     await act(async () => root.unmount());
+    host.remove();
     vi.unstubAllGlobals();
   }
 });
 
-it('shows a second page of a long dataset without changing which songs it contains', async () => {
-  const items = Array.from({ length: 26 }, (_, index) => ({
+it('searches across dataset pages and returns to page one when the query changes', async () => {
+  const items = Array.from({ length: 60 }, (_, index) => ({
     id: `item-${index + 1}`, title: `Recording ${index + 1}`, source: `item-${index + 1}.wav`,
-    seconds: 12, lyrics_state: 'done', style_state: 'done', style: 'Ready',
+    seconds: 12, lyrics: index === 53 ? 'Midnight chorus' : '', lyrics_state: 'done',
+    style: index === 58 ? 'Bossa nova' : 'Ready', style_state: 'done',
   }));
   const state = { runs: [], datasets: [{ id: 'set', name: 'Paged dataset', items }],
     recipe_defaults: {}, recipe_fields: [], pack: [], listen: { ready: true } };
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('fetch', async () => Response.json(state));
   const host = document.createElement('div');
+  document.body.append(host);
   const root = createRoot(host);
   try {
     await act(async () => root.render(<TrainingPanel />));
+    const shortcut = () => new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, cancelable: true });
+    expect(window.dispatchEvent(shortcut())).toBe(true);
     const open = [...host.querySelectorAll('button')].find(button => button.textContent?.includes('Paged dataset'))!;
     await act(async () => open.click());
-    expect(host.textContent).toContain('1–25 / 26');
+    expect(host.textContent).toContain('1–25 / 60');
     expect(host.textContent).not.toContain('Recording 26');
-    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="trainingNextPage"]')!.click());
-    expect(host.textContent).toContain('26–26 / 26');
-    expect(host.textContent).toContain('Recording 26');
+    const next = () => act(async () => host.querySelector<HTMLButtonElement>('[aria-label="trainingNextPage"]')!.click());
+    const search = host.querySelector<HTMLInputElement>('input[type="search"]')!;
+    const typeQuery = (value: string) => act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, value);
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(window.dispatchEvent(shortcut())).toBe(false);
+    expect(document.activeElement).toBe(search);
+    await next();
+    await typeQuery('Recording');
+    expect(host.textContent).toContain('1–25 / 60');
+    await typeQuery(' RECORDING 47 ');
+    expect(host.textContent).toContain('Recording 47');
     expect(host.textContent).not.toContain('Recording 25');
-    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="trainingPreviousPage"]')!.click());
+    await typeQuery('MIDNIGHT');
+    expect(host.textContent).toContain('Recording 54');
+    await typeQuery('bossa');
+    expect(host.textContent).toContain('Recording 59');
+    await typeQuery('no such recording');
+    expect(host.querySelector('[role="status"]')?.textContent).toBe('No results found');
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Clear search"]')!.click());
+    expect(search.value).toBe('');
+    expect(host.textContent).toContain('1–25 / 60');
     expect(host.textContent).toContain('Recording 25');
+    await next();
+    await next();
+    expect(host.textContent).toContain('51–60 / 60');
   } finally {
     await act(async () => root.unmount());
+    host.remove();
     vi.unstubAllGlobals();
   }
 });
 
-it.each([undefined, 'ruach-rs-tw-2.0x0.75'])('starts a signed trainer with training base %s', async base => {
+it.each([undefined, 'ruach-rs-tw-2.0x0.75', 'gguf:YuE2-RS-FTW-4.6B-Q8_0.gguf', 'ruach-rs-ftw-4.6b'])('starts the trainer with training base %s', async base => {
+  const native = Boolean(base?.toLowerCase().includes('ftw'));
   const state = {
-    pack: [], pack_ready: false, trainer_weights_ready: true, training_shared_weights_ready: true,
+    pack: [], pack_ready: true, trainer_weights_ready: true, training_shared_weights_ready: true,
     training_bases: base ? [{ id: 'stock', label: 'Stock', bytes: 300, installed: false },
-      { id: base, label: 'Ruach', bytes: 400, installed: true }] : undefined,
+      { id: base, label: 'Ruach', bytes: 400, installed: true, requires_native_bases: native }] : undefined,
     card_trains: true, listen: { ready: true }, runs: [],
     recipe_defaults: { preset: 'balanced', seed: 42 }, recipe_fields: [],
-    trainers: [{ id: 'music-train-bundled', label: 'Bundled', version: 'original', installed: false, bytes: 500 },
-      { id: 'signed-trainer', label: 'Signed', version: 'revised', installed_version: 'revised', installed: true, bytes: 700 }],
+    trainers: [
+      { id: 'music-train-bundled', label: 'Bundled', version: 'original', installed: true, bytes: 500 },
+      ...(native ? [{ id: 'next', label: 'Native', version: 'new', installed: true, bytes: 500, supports_native_bases: true }] : []),
+    ],
     datasets: [{ id: 'set', name: 'Test vocals', items: [{
       id: 'track', source: 'track.wav', title: 'Track', seconds: 12, lyrics_state: 'done', style_state: 'done',
     }] }],
@@ -164,6 +372,7 @@ it.each([undefined, 'ruach-rs-tw-2.0x0.75'])('starts a signed trainer with train
     return Response.json(url === '/v1/training' ? state : { id: 'run' });
   });
   const host = document.createElement('div');
+  document.body.append(host);
   const root = createRoot(host);
   const press = async (text: string) => {
     const target = [...host.querySelectorAll('button')].find(button => button.textContent?.includes(text))!;
@@ -174,36 +383,78 @@ it.each([undefined, 'ruach-rs-tw-2.0x0.75'])('starts a signed trainer with train
     await act(async () => root.render(<TrainingPanel />));
     await press('Test vocals');
     await press('2 · trainingStepTrain');
-    const trainer = host.querySelector<HTMLSelectElement>('select:has(option[value="signed-trainer"])')!;
-    await act(async () => {
-      trainer.value = 'signed-trainer';
-      trainer.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    if (native) {
+      expect(field(host, 'trainingBase')).toBeNull();
+      await pick(host, 'trainingTrainer', 'Native');
+    }
     if (base) {
-      const baseSelect = host.querySelector<HTMLSelectElement>(`select:has(option[value="${base}"])`)!;
-      await act(async () => {
-        baseSelect.value = base;
-        baseSelect.dispatchEvent(new Event('change', { bubbles: true }));
-      });
+      await pick(host, 'trainingBase', 'Ruach');
       await press('trainingBackSongs');
       await press('2 · trainingStepTrain');
-      expect(host.querySelector<HTMLSelectElement>(`select:has(option[value="${base}"])`)?.value).toBe(base);
-      const reopenedTrainer = host.querySelector<HTMLSelectElement>('select:has(option[value="signed-trainer"])')!;
-      await act(async () => {
-        reopenedTrainer.value = 'signed-trainer';
-        reopenedTrainer.dispatchEvent(new Event('change', { bubbles: true }));
-      });
+      expect(field(host, 'trainingBase')?.value).toBe('Ruach');
     }
     await press('trainingStart');
     expect(start).toHaveBeenCalledWith({ dataset_id: 'set', name: 'Test vocals', recipe: state.recipe_defaults,
-      trainer_id: 'signed-trainer', ...(base ? { base_id: base } : {}) });
+      ...(native ? { trainer_id: 'next' } : {}),
+      ...(base ? { base_id: base } : {}) });
   } finally {
     await act(async () => root.unmount());
+    host.remove();
     vi.unstubAllGlobals();
   }
 });
-it.each(['sa3', 'heartmula', 'rvc'])('starts %s training with its native defaults', async target => {
-  const endpoint = `/v1/training/${target === 'rvc' ? 'rvc-burn' : `hotstep-${target}`}`;
+it('installs and starts the selected 5.5 trainer when only stock is compatible', async () => {
+  const retained = { id: 'music-train-5.5', label: 'HOT-Step 5.5', installed: false, bytes: 500 };
+  const state = {
+    pack: [], pack_ready: true, trainer_weights_ready: true, training_shared_weights_ready: true,
+    card_trains: true, listen: { ready: true }, runs: [], recipe_defaults: {}, recipe_fields: [],
+    trainers: [{ id: 'music-train-bundled', label: 'Current', installed: true, supports_native_bases: true }, retained],
+    training_bases: [{ id: 'stock', label: 'Stock', installed: true },
+      { id: 'ruach-rs-ftw-4.6b', label: 'FTW', installed: true, requires_native_bases: true }],
+    datasets: [{ id: 'set', name: 'Training vocals', items: [
+      { id: 'track', source: 'track.wav', title: 'Track', seconds: 12, lyrics_state: 'done', style_state: 'done' },
+    ] }],
+  };
+  const posts: string[] = [];
+  const start = vi.fn();
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      posts.push(url);
+      if (url === '/v1/training/bases/stock/install?trainer_id=music-train-5.5') retained.installed = true;
+      if (url === '/v1/training/runs') start(JSON.parse(String(init.body)));
+    }
+    return Response.json(url === '/v1/training' ? state : { started: true });
+  });
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const button = (text: string) => [...host.querySelectorAll('button')].find(el => el.textContent?.includes(text));
+  const press = async (text: string) => {
+    expect(button(text)?.disabled).toBe(false);
+    await act(async () => button(text)!.click());
+  };
+  try {
+    await act(async () => root.render(<TrainingPanel />));
+    await press('Training vocals');
+    await press('2 · trainingStepTrain');
+    await pick(host, 'trainingBase', 'FTW');
+    await pick(host, 'trainingTrainer', retained.label);
+    expect(field(host, 'trainingBase')).toBeNull();
+    expect(button('trainingStart')?.disabled).not.toBe(false);
+    await press('trainingDownload');
+    expect(posts).toEqual(['/v1/training/bases/stock/install?trainer_id=music-train-5.5']);
+    await press('trainingStart');
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({ trainer_id: retained.id, base_id: 'stock' }));
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each(['sa3', 'heartmula'])('starts %s training with its native defaults', async target => {
+  const endpoint = `/v1/training/hotstep-${target}`;
   const state = {
     pack: [], pack_ready: false, card_trains: false, listen: { ready: true }, runs: [],
     recipe_defaults: { preset: 'balanced', seed: 42 }, recipe_fields: [],
@@ -225,6 +476,7 @@ it.each(['sa3', 'heartmula', 'rvc'])('starts %s training with its native default
     return Response.json({});
   });
   const host = document.createElement('div');
+  document.body.append(host);
   const root = createRoot(host);
   const press = async (text: string) => {
     const button = [...host.querySelectorAll('button')].find(item => item.textContent?.includes(text));
@@ -235,19 +487,21 @@ it.each(['sa3', 'heartmula', 'rvc'])('starts %s training with its native default
     await act(async () => root.render(<TrainingPanel />));
     await press('Instrumentals');
     await press('2 · trainingStepTrain');
-    const engine = host.querySelector<HTMLSelectElement>('select:has(option[value="sa3"])')!;
-    await act(async () => {
-      engine.value = target;
-      engine.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    const engine = field(host, 'Training engine');
+    expect(engine?.value).toBe('YuE2');
+    await act(async () => engine!.click());
+    const options = [...document.querySelectorAll<HTMLElement>('[role="listbox"][aria-label="Training engine"] [role="option"]')];
+    expect(options.map(node => node.textContent)).toEqual(['YuE2', 'ACE Music V1 Flash · HOT-Step', 'HeartMuLa 3B · HOT-Step', 'Stable Audio 3 Medium · HOT-Step']);
+    await act(async () => options
+      .find(node => node.textContent === (target === 'sa3' ? 'Stable Audio 3 Medium · HOT-Step' : 'HeartMuLa 3B · HOT-Step'))!.click());
     await press('trainingStart');
     expect(start).toHaveBeenCalledWith({
       dataset_id: 'instrumental-set', name: 'Instrumentals',
-      settings: target === 'rvc' ? { epochs: 5, batch_size: 4, learning_rate: 0.0001 }
-        : { steps: 200, rank: 8, alpha: 8, learning_rate: 0.0001, duration_seconds: 30, seed: 42 },
+      settings: { steps: 200, rank: 8, alpha: 8, learning_rate: 0.0001, duration_seconds: 30, seed: 42 },
     });
   } finally {
     await act(async () => root.unmount());
+    host.remove();
     vi.unstubAllGlobals();
   }
 });

@@ -3,10 +3,13 @@ import type { ButterchurnVisualizer } from 'butterchurn';
 import type AudioMotionAnalyzer from 'audiomotion-analyzer';
 import type { ConstructorOptions } from 'audiomotion-analyzer';
 import { useI18n } from '../../context/I18nContext';
+import { ruFixPlayerDj } from '../../i18n/ruFixPlayerDj';
 import { onVisualizer, onVisualizerCommand, setVisualizer, visualizer, type VisualizerEngine, type VisualizerState } from '../../services/visualizerState';
 import { loadButterchurn } from '../../services/butterchurn';
-import { blackHoleDrive, createBlackHoleVisualizer, type BlackHoleDrive, type BlackHoleVisualizer } from '../../services/blackHole';
+import { blackHoleDrive, createBlackHoleVisualizer, VisualizerWebGLError, type BlackHoleDrive, type BlackHoleVisualizer } from '../../services/blackHole';
 import { createTunnelVisualizer, tunnelDrive, type TunnelDrive, type TunnelVisualizer } from '../../services/tunnel';
+import { ErrorNote } from '../kit/ErrorNote';
+import { createShaderVisualizer, SHADER_LOOKS } from '../../services/visualizerShaders';
 
 /**
  * One picture of the music, from a Web Audio source: MilkDrop through
@@ -83,6 +86,13 @@ export function loadMilkdropPresets(): Promise<[string, object][]> {
 
 const BLEND = 2.7;
 
+const WEBGL_FAILURE_HEADLINES = {
+  shader: 'vizShaderFailed',
+  program: 'vizProgramFailed',
+} as const;
+
+type VisualizerProblem = { id: number; stage: VisualizerWebGLError['stage'] | null; detail: string };
+
 /** The MilkDrop presets by name, for the agent and the lists. */
 export async function milkdropPresetNames(): Promise<string[]> {
   return (await loadMilkdropPresets()).map(([name]) => name);
@@ -94,19 +104,21 @@ export const VisualizerView: React.FC<{
   onFullscreen?: () => void;
   onEscape?: () => void;
 }> = ({ context, source, onFullscreen, onEscape }) => {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const box = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const milkdrop = useRef<ButterchurnVisualizer | null>(null);
   const analyser = useRef<AudioMotionAnalyzer | null>(null);
   const hole = useRef<BlackHoleVisualizer | null>(null);
   const tunnel = useRef<TunnelVisualizer | null>(null);
+  const shader = useRef<ReturnType<typeof createShaderVisualizer> | null>(null);
   const blended = useRef(false);
+  const failureId = useRef(0);
   const [view, setView] = useState<VisualizerState>(visualizer);
   const [presets, setPresets] = useState<[string, object][]>([]);
   const [ready, setReady] = useState(false);
   const [flash, setFlash] = useState<string | null>(null);
-  const [problem, setProblem] = useState<string | null>(null);
+  const [problem, setProblem] = useState<VisualizerProblem | null>(null);
   const { engine, preset, look, locked, random, showName, cycleSeconds } = view;
 
   useEffect(() => onVisualizer(setView), []);
@@ -118,10 +130,15 @@ export const VisualizerView: React.FC<{
       ? t('vizBlackHole')
       : engine === 'tunnel'
         ? t('vizTunnel')
-        : t(`vizLook_${SPECTRUM_LOOKS[lookIndex].id}` as never);
+        : engine === 'shaders' ? view.shaderLook : t(`vizLook_${SPECTRUM_LOOKS[lookIndex].id}` as never);
 
   const step = useCallback((direction: 1 | -1) => {
     if (engine === 'blackhole' || engine === 'tunnel') return;
+    if (engine === 'shaders') {
+      const index = SHADER_LOOKS.indexOf(visualizer().shaderLook);
+      setVisualizer({ shaderLook: SHADER_LOOKS[(index + direction + SHADER_LOOKS.length) % SHADER_LOOKS.length] });
+      return;
+    }
     if (engine === 'spectrum') {
       setVisualizer({ look: SPECTRUM_LOOKS[(lookIndex + direction + SPECTRUM_LOOKS.length) % SPECTRUM_LOOKS.length].id });
       return;
@@ -142,6 +159,11 @@ export const VisualizerView: React.FC<{
   useEffect(() => {
     setProblem(null);
     setReady(false);
+    const recordProblem = (error: unknown) => setProblem({
+      id: ++failureId.current,
+      stage: error instanceof VisualizerWebGLError ? error.stage : null,
+      detail: error instanceof Error ? error.message : String(error),
+    });
     if (engine === 'milkdrop') {
       let cancelled = false;
       let frame = 0;
@@ -150,10 +172,13 @@ export const VisualizerView: React.FC<{
         const width = box.current.clientWidth || 640;
         const height = box.current.clientHeight || 360;
         // the canvas holds as many pixels as it shows before MilkDrop draws its first frame into it
+        // butterchurn draws its output over width x height of the canvas, so both are the canvas's own pixels
         const ratio = window.devicePixelRatio || 1;
         canvas.current.width = Math.round(width * ratio);
         canvas.current.height = Math.round(height * ratio);
-        const drawer = butterchurn.createVisualizer(context, canvas.current, { width, height, pixelRatio: ratio, textureRatio: 1 });
+        const drawer = butterchurn.createVisualizer(context, canvas.current, {
+          width: canvas.current.width, height: canvas.current.height, pixelRatio: 1, textureRatio: 1,
+        });
         drawer.connectAudio(source);
         milkdrop.current = drawer;
         blended.current = false;
@@ -164,12 +189,43 @@ export const VisualizerView: React.FC<{
           frame = requestAnimationFrame(draw);
         };
         frame = requestAnimationFrame(draw);
-      }).catch((error) => setProblem(error instanceof Error ? error.message : String(error)));
+      }).catch((error) => {
+        if (!cancelled) recordProblem(error);
+      });
       return () => {
         cancelled = true;
         cancelAnimationFrame(frame);
         if (milkdrop.current) milkdrop.current.disconnectAudio(source);
         milkdrop.current = null;
+      };
+    }
+    if (engine === 'shaders') {
+      let frame = 0;
+      let tap: AnalyserNode | null = null;
+      const bins = new Uint8Array(1024);
+      const started = performance.now();
+      try {
+        if (!canvas.current || !box.current) return undefined;
+        shader.current = createShaderVisualizer(canvas.current);
+        shader.current.resize(box.current.clientWidth || 640, box.current.clientHeight || 360);
+        tap = context.createAnalyser();
+        tap.fftSize = 2048;
+        tap.smoothingTimeConstant = 0.65;
+        source.connect(tap);
+        setReady(true);
+        const draw = () => {
+          if (!shader.current || !tap) return;
+          tap.getByteFrequencyData(bins);
+          shader.current.render((performance.now() - started) / 1000, bins, context.sampleRate, visualizer().shaderLook);
+          frame = requestAnimationFrame(draw);
+        };
+        frame = requestAnimationFrame(draw);
+      } catch (error) { recordProblem(error); }
+      return () => {
+        cancelAnimationFrame(frame);
+        if (tap) { try { source.disconnect(tap); } catch { /* already gone */ } }
+        shader.current?.destroy();
+        shader.current = null;
       };
     }
     if (engine === 'blackhole') {
@@ -203,7 +259,7 @@ export const VisualizerView: React.FC<{
         };
         frame = requestAnimationFrame(draw);
       } catch (error) {
-        setProblem(error instanceof Error ? error.message : String(error));
+        recordProblem(error);
       }
       return () => {
         cancelAnimationFrame(frame);
@@ -250,7 +306,7 @@ export const VisualizerView: React.FC<{
         };
         frame = requestAnimationFrame(draw);
       } catch (error) {
-        setProblem(error instanceof Error ? error.message : String(error));
+        recordProblem(error);
       }
       return () => {
         cancelAnimationFrame(frame);
@@ -266,7 +322,9 @@ export const VisualizerView: React.FC<{
       if (cancelled || !box.current) return;
       analyser.current = new module.default(box.current, { ...BASE, ...SPECTRUM_LOOKS[lookIndex].options, source });
       setReady(true);
-    }).catch((error) => setProblem(error instanceof Error ? error.message : String(error)));
+    }).catch((error) => {
+      if (!cancelled) recordProblem(error);
+    });
     return () => {
       cancelled = true;
       analyser.current?.destroy();
@@ -293,7 +351,7 @@ export const VisualizerView: React.FC<{
     setFlash(name);
     const hide = window.setTimeout(() => setFlash(null), 2500);
     return () => window.clearTimeout(hide);
-  }, [ready, engine, preset, lookIndex, presets]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ready, engine, preset, lookIndex, presets, view.shaderLook]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // MilkDrop moves on by itself unless held
   useEffect(() => {
@@ -311,10 +369,11 @@ export const VisualizerView: React.FC<{
         const ratio = window.devicePixelRatio || 1;
         canvas.current.width = Math.round(node.clientWidth * ratio);
         canvas.current.height = Math.round(node.clientHeight * ratio);
-        milkdrop.current.setRendererSize(node.clientWidth, node.clientHeight);
+        milkdrop.current.setRendererSize(canvas.current.width, canvas.current.height);
       }
       hole.current?.resize(node.clientWidth, node.clientHeight);
       tunnel.current?.resize(node.clientWidth, node.clientHeight);
+      shader.current?.resize(node.clientWidth, node.clientHeight);
     });
     observer.observe(node);
     return () => observer.disconnect();
@@ -342,7 +401,7 @@ export const VisualizerView: React.FC<{
       onDoubleClick={onFullscreen}
       className="relative h-full w-full overflow-hidden bg-black outline-hidden"
     >
-      {(engine === 'milkdrop' || engine === 'blackhole' || engine === 'tunnel') && (
+      {(engine === 'milkdrop' || engine === 'blackhole' || engine === 'tunnel' || engine === 'shaders') && (
         <canvas key={engine} ref={canvas} data-webgl className="absolute inset-0 h-full w-full" />
       )}
       {showName && flash && (
@@ -356,7 +415,21 @@ export const VisualizerView: React.FC<{
       {!ready && !problem && (
         <div className="absolute inset-0 grid place-items-center text-xs text-zinc-400">{t('vizLoading')}</div>
       )}
-      {problem && <div className="absolute inset-0 grid place-items-center p-4 text-center text-xs text-rose-300">{t('vizFailed')}: {problem}</div>}
+      {problem && (
+        <div className="absolute inset-0 z-10 grid place-items-center overflow-auto p-4">
+          <div
+            className="w-full min-w-0 max-w-lg rounded-lg bg-[var(--color-surface)]"
+            onDoubleClick={(event) => event.stopPropagation()}
+          >
+            <ErrorNote
+              key={problem.id}
+              compact
+              text={problem.stage ? ruFixPlayerDj[language][WEBGL_FAILURE_HEADLINES[problem.stage]] : t('vizFailed')}
+              detail={problem.detail}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

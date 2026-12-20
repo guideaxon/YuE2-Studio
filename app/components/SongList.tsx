@@ -1,9 +1,20 @@
-import React, { useState, useMemo, useRef, useEffect } from 'react';
+import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
+import { SongHeart } from './SongHeart';
+import { LibraryWindow } from './LibraryWindow';
+import { isBrowseString, persistentLibraryStrings, useBrowsePreference } from '../services/libraryBrowsePreferences';
 import { Playlist, Song } from '../types';
-import { Play, MoreHorizontal, Heart, ListPlus, Pause, Search, Filter, Check, Loader2, Share2, Video, Info, Clock, Timer, ImagePlus, Pencil, Clapperboard, ListMusic, Trash2, Piano, Download, ListStart, ListEnd, Rows3, Rows4, Sparkles, FileAudio, GitBranch, Mic2, Layers } from 'lucide-react';
+import { Play, MoreHorizontal, Heart, ListPlus, Pause, Search, Filter, Check, Loader2, Share2, Video, Info, Clock, Timer, ImagePlus, Pencil, Clapperboard, ListMusic, Trash2, Piano, Download, ListStart, ListEnd, Rows3, Rows4, Sparkles, FileAudio, GitBranch, Mic2, Layers, Disc3 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { paidCopy } from '../i18n/songErrors';
+import { ConfirmDialog } from './ConfirmDialog';
 import { useI18n } from '../context/I18nContext';
-import type { TranslationKey } from '../i18n/translations';
+import type { Language, TranslationKey } from '../i18n/translations';
+import { songListBadges } from '../i18n/songListBadges';
+import { failureStrings } from '../i18n/failures';
+import { recipeText } from '../i18n/musicRecipes';
+import { songRecipe } from '../services/musicRecipes';
+import { apiUrl } from '../services/apiBase';
+import { serviceErrorStrings } from '../i18n/ruFixServiceErrors';
 import { SongDropdownMenu } from './SongDropdownMenu';
 import { SongCover } from './AlbumCover';
 import { cloudMusicModel, cloudMusicModelName, nativeMusicEngineName, renameNativeSong } from '../services/nativeLibrary';
@@ -19,6 +30,9 @@ import { onPlayHistory } from '../services/playHistory';
 import { downloadSongAudio } from '../services/songDownload';
 import { saveTrackZip } from '../services/trackZip';
 import { nameMatches, searchWords, songMatches } from '../services/songSearch';
+import { SecondaryButton, CancelWorkButton } from './kit/Buttons';
+import type { CompareRequest } from './CompareDialog';
+import { isVevoJobSettings } from '../services/generations';
 
 interface SongListProps {
     songs: Song[];
@@ -32,6 +46,7 @@ interface SongListProps {
     onSelect: (song: Song) => void;
     /** The whole library, where a song's stems are found when the list holds the song alone. */
     librarySongs?: Song[];
+    /** Every native playlist and album, for the Unassigned filter. */
     collections?: Playlist[];
     /** The playlist the list shows, when it is not the whole library. */
     scopeName?: string;
@@ -46,6 +61,8 @@ interface SongListProps {
     onDeleteMany?: (songs: Song[]) => void;
     /** Adds every chosen song to one playlist. */
     onAddManyToPlaylist?: (songs: Song[]) => void;
+    /** Adds every chosen song to one album. */
+    onAddManyToAlbum?: (songs: Song[]) => void;
     /** Turns every chosen song into MIDI, one after another. */
     onMidiMany?: (songs: Song[]) => void;
     /** Inside another page, which scrolls and names the list itself. */
@@ -58,11 +75,15 @@ interface SongListProps {
     defaultOrder?: SongOrder;
     onCancelJob?: (jobId: string) => void;
     onResetJob?: (jobId: string) => void;
+    onPaidAction?: (jobId: string, action: 'recover' | 'wav' | 'discard') => Promise<void>;
     /** Makes a failed song again: its LoRA at 1.0 on Composition when its score could not be written, as it was when
      *  the card computed something other than sound. */
     onScoreAgain?: (jobId: string, how: 'score-strength' | 'again') => void;
     onCancelAll?: () => void;
     onResetAll?: () => void;
+    onToggleGenerationPause?: () => void;
+    generationPaused?: boolean;
+    generationPauseBusy?: boolean;
     activeJobCount?: number;
     /** What an empty list says when nothing is searched or filtered. */
     emptyMessage?: string;
@@ -73,15 +94,17 @@ interface SongListProps {
 
 
 // Define Filter Types
-type FilterType = 'liked' | 'made' | 'imported' | 'derived' | 'karaoke' | 'versions' | 'generating' | 'unassigned';
+type FilterType = 'liked' | 'rating4' | 'made' | 'imported' | 'derived' | 'karaoke' | 'versions' | 'generating' | 'unassigned';
 /** Where a song came from: these filters add up, the others narrow. */
 const SOURCE_FILTERS: FilterType[] = ['made', 'imported', 'derived'];
+const FILTER_IDS: FilterType[] = ['made', 'imported', 'derived', 'liked', 'rating4', 'karaoke', 'versions', 'generating', 'unassigned'];
+const isFilterList = (value: unknown): value is FilterType[] => Array.isArray(value) && value.every(id => FILTER_IDS.includes(id));
 const isImported = (song: Song) => song.ditModel === 'imported-audio';
 
 /** Rows with their cover, style and actions, or one line each. */
-type Density = 'comfortable' | 'compact';
-const DENSITY_KEY = 'studio.library.density';
-function readDensity(): Density {
+export type Density = 'comfortable' | 'compact';
+export const DENSITY_KEY = 'studio.library.density';
+export function readDensity(): Density {
     try {
         return window.localStorage.getItem(DENSITY_KEY) === 'compact' ? 'compact' : 'comfortable';
     } catch {
@@ -91,17 +114,24 @@ function readDensity(): Density {
 
 /// The badge names the complete component set the track was rendered with —
 /// that is what actually determines its fidelity.
-const PROFILE_BADGE: Record<string, string> = {
-    native: 'Full',
-    'quality-q8': 'Q8',
-    balanced: 'Bal',
-    light: 'Light',
-};
-
-const getProfileBadge = (song: Song): string => {
+const getProfileBadge = (song: Song, language: Language): string => {
+    const labels = songListBadges[language];
     if (song.ditModel === 'openrouter') return 'OpenRouter';
-    if (song.ditModel === 'imported-audio') return 'Import';
-    return song.lmModel ? PROFILE_BADGE[song.lmModel] ?? song.lmModel : nativeMusicEngineName(song.ditModel);
+    if (song.ditModel === 'imported-audio') return labels.import;
+    switch (song.lmModel) {
+        case 'native': return labels.full;
+        case 'balanced': return labels.balanced;
+        case 'light':
+        case 'recommended-light': return labels.light;
+        case 'minimal': return labels.fast;
+        case 'own': return labels.own;
+        case 'quality-q8': return 'Q8';
+        case 'balanced-mxfp4':
+        case 'quality-mxfp4': return 'MXFP4';
+        case 'quality-lm-nvfp4':
+        case 'quality-nvfp4': return 'NVFP4';
+        default: return song.lmModel || nativeMusicEngineName(song.ditModel);
+    }
 };
 
 const createDragPreview = (element: HTMLElement) => {
@@ -138,6 +168,27 @@ const createDragPreview = (element: HTMLElement) => {
 
 /** A generation's card rather than a song: being made, or stopped and waiting to be cleared. */
 export const isCard = (song: Song) => Boolean(song.isGenerating) || song.stage === 'cancelled' || song.stage === 'failed';
+const hasUnsavedAudio = (song: Song) =>
+    song.failureCode === 'paid_audio_pending' || song.failureCode === 'paid_audio_in_memory';
+// Discarding a paid recording requires its own confirmation, never bulk job cleanup.
+export const isEndedCard = (song: Song) => !song.isGenerating && !hasUnsavedAudio(song)
+    && (song.stage === 'cancelled' || song.stage === 'failed');
+
+function VevoElapsed({ submittedAt, label }: { submittedAt: number; label: string }) {
+    const [now, setNow] = useState(Date.now);
+    useEffect(() => {
+        const timer = window.setInterval(() => setNow(Date.now()), 1000);
+        return () => window.clearInterval(timer);
+    }, []);
+    const seconds = Math.max(0, Math.floor((now - submittedAt) / 1000));
+    return (
+        <time dateTime={`PT${seconds}S`} title={label} className="text-[10px] text-zinc-500">
+            {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}
+        </time>
+    );
+}
+
+const NO_REFERENCE_TRACKS: NonNullable<SongListProps['referenceTracks']> = [];
 
 export const SongList: React.FC<SongListProps> = ({
     songs,
@@ -145,7 +196,7 @@ export const SongList: React.FC<SongListProps> = ({
     selectedSong,
     likedSongIds,
     isPlaying,
-    referenceTracks = [],
+    referenceTracks = NO_REFERENCE_TRACKS,
     onPlay,
     onSelect,
     librarySongs,
@@ -160,6 +211,7 @@ export const SongList: React.FC<SongListProps> = ({
     onSongUpdate,
     onDeleteMany,
     onAddManyToPlaylist,
+    onAddManyToAlbum,
     onMidiMany,
     embedded = false,
     detailsSongId = null,
@@ -168,7 +220,11 @@ export const SongList: React.FC<SongListProps> = ({
     defaultOrder = 'newest',
     onCancelJob,
     onCancelAll,
+    onToggleGenerationPause,
+    generationPaused = false,
+    generationPauseBusy = false,
     onResetJob,
+    onPaidAction,
     onScoreAgain,
     onResetAll,
     activeJobCount = 0,
@@ -188,9 +244,12 @@ export const SongList: React.FC<SongListProps> = ({
     // the row a shift-click selects from
     const anchorId = useRef<string | null>(null);
     const [order, setOrder] = useListOrder(orderKey, defaultOrder, orders);
-    const [searchQuery, setSearchQuery] = useState('');
-    const [activeFilters, setActiveFilters] = useState<Set<FilterType>>(new Set());
+    const [searchQuery, setSearchQuery] = useBrowsePreference(`search.${orderKey}`, '', isBrowseString);
+    const [filterIds, setFilterIds] = useBrowsePreference<FilterType[]>(`filters.${orderKey}`, [], isFilterList);
+    const activeFilters = useMemo(() => new Set(filterIds.filter(id => id !== 'unassigned' || Boolean(collections))), [filterIds, collections]);
+    const clearFilters = () => { setFilterIds([]); setSearchQuery(''); };
     const [isFilterOpen, setIsFilterOpen] = useState(false);
+    // Selection begins only when a checkbox is clicked (or Select is pressed).
     const [isSelecting, setIsSelecting] = useState(false);
     const [cancelStage, setCancelStage] = useState<'cancel' | 'reset'>('cancel');
     // Reset cancel stage when no jobs left
@@ -203,6 +262,7 @@ export const SongList: React.FC<SongListProps> = ({
         { id: 'imported', label: t('filterImported'), icon: <FileAudio size={16} /> },
         { id: 'derived', label: t('filterDerived'), icon: <GitBranch size={16} /> },
         { id: 'liked', label: t('liked'), icon: <Heart size={16} /> },
+        { id: 'rating4', label: t('filterRating4'), icon: <Heart size={16} fill="currentColor" /> },
         { id: 'karaoke', label: t('filterKaraoke'), icon: <Mic2 size={16} /> },
         { id: 'versions', label: t('filterVersions'), icon: <Layers size={16} /> },
         { id: 'generating', label: t('generatingStatus'), icon: <Loader2 size={16} /> },
@@ -240,14 +300,16 @@ export const SongList: React.FC<SongListProps> = ({
     }, [songs]);
 
     const toggleFilter = (filterId: FilterType) => {
-        setActiveFilters(prev => {
+        setFilterIds(prev => {
             const newFilters = new Set(prev);
             if (newFilters.has(filterId)) {
                 newFilters.delete(filterId);
             } else {
                 newFilters.add(filterId);
+                if (filterId === 'liked') newFilters.delete('rating4');
+                if (filterId === 'rating4') newFilters.delete('liked');
             }
-            return newFilters;
+            return [...newFilters];
         });
     };
 
@@ -270,7 +332,9 @@ export const SongList: React.FC<SongListProps> = ({
     const assignedIds = useMemo(() => new Set(collections?.flatMap(collection => collection.songIds ?? [])), [collections]);
     const words = useMemo(() => searchWords(searchQuery), [searchQuery]);
 
+
     const filteredSongs = useMemo(() => {
+        const sources = SOURCE_FILTERS.filter(filter => activeFilters.has(filter));
         return songs.filter(song => {
             // 1. Search Logic
             if (!songMatches(song, words)) return false;
@@ -278,12 +342,12 @@ export const SongList: React.FC<SongListProps> = ({
             // 2. Filter Logic
             if (activeFilters.size === 0) return true;
 
-            const sources = SOURCE_FILTERS.filter(filter => activeFilters.has(filter));
             if (sources.length) {
                 const source: FilterType = isImported(song) ? 'imported' : song.derived ? 'derived' : 'made';
                 if (!sources.includes(source)) return false;
             }
             if (activeFilters.has('liked') && !likedSongIds.has(song.id)) return false;
+            if (activeFilters.has('rating4') && !(song.rating !== undefined && song.rating >= 4)) return false;
             if (activeFilters.has('karaoke') && !song.lrcContent) return false;
             if (activeFilters.has('versions') && !(song.audioVersions?.length)) return false;
             if (activeFilters.has('generating') && !song.isGenerating) return false;
@@ -311,7 +375,7 @@ export const SongList: React.FC<SongListProps> = ({
         [filteredSongs, librarySongs, songs],
     );
 
-    const listItems = useMemo(() => {
+    const liveItems = useMemo(() => {
         const newestFirst = (a: { createdAt: Date }, b: { createdAt: Date }) => b.createdAt.getTime() - a.createdAt.getTime();
         const songItem = (song: Song) => ({ type: 'song' as const, id: song.id, createdAt: song.createdAt, song });
         const cards = listedSongs.filter(isCard).map(songItem).sort(newestFirst);
@@ -333,6 +397,22 @@ export const SongList: React.FC<SongListProps> = ({
         return [...cards, ...finished];
     }, [listedSongs, filteredUploads, order, language, order === 'recentlyPlayed' ? playedTick : 0]); // eslint-disable-line react-hooks/exhaustive-deps
 
+    // while a heart's menu is open the list keeps the rows and their order it had when the menu opened
+    const latestItems = useRef(liveItems);
+    latestItems.current = liveItems;
+    const openHeartMenus = useRef(0);
+    const [heldItems, setHeldItems] = useState<typeof liveItems | null>(null);
+    const holdListWhileMenuOpen = useCallback((open: boolean) => {
+        openHeartMenus.current = Math.max(0, openHeartMenus.current + (open ? 1 : -1));
+        setHeldItems(held => (openHeartMenus.current > 0 ? held ?? latestItems.current : null));
+    }, []);
+    const listItems = heldItems ?? liveItems;
+    const scrollRef = useRef<HTMLDivElement>(null);
+    const itemKey = useCallback((item: typeof listItems[number]) => (
+        item.type === 'song' ? item.song.viewKey ?? item.id : `upload_${item.id}`
+    ), []);
+    const windowed = !embedded && listItems.length > 200 && typeof window !== 'undefined';
+
     // what plays after a song: the list's songs in the order shown
     const queue = useMemo(
         () => listItems.flatMap(item => (item.type === 'song' && !isCard(item.song) && item.song.audioUrl ? [item.song] : [])),
@@ -340,13 +420,15 @@ export const SongList: React.FC<SongListProps> = ({
     );
 
     // what a selection can reach is what is on screen: folded stems are not
+    const canSelectEnded = Boolean(onDeleteMany && onResetJob);
     const selectableSongs = useMemo(
-        () => listedSongs.filter(song => !isCard(song)).flatMap(song => [song, ...(openStems.has(song.id) ? stemsOf.get(song.id) ?? [] : [])]),
-        [listedSongs, openStems, stemsOf]
+        () => listedSongs.filter(song => !isCard(song) || (canSelectEnded && isEndedCard(song))).flatMap(song => [song, ...(openStems.has(song.id) ? stemsOf.get(song.id) ?? [] : [])]),
+        [listedSongs, openStems, stemsOf, canSelectEnded]
     );
 
     const allSelected = selectableSongs.length > 0 && selectableSongs.every(song => selectedIds.has(song.id));
     const selectedSongs = selectableSongs.filter(song => selectedIds.has(song.id));
+    const selectedIncludesEnded = selectedSongs.some(isEndedCard);
     const allSelectedLiked = selectedSongs.length > 0 && selectedSongs.every(song => likedSongIds.has(song.id));
 
     const leaveSelection = () => {
@@ -356,7 +438,7 @@ export const SongList: React.FC<SongListProps> = ({
     };
     // a click marks one row; with shift, every row from the last one marked
     const toggleSelected = (song: Song, range: boolean) => {
-        if (isCard(song)) return;
+        if (isCard(song) && !(canSelectEnded && isEndedCard(song))) return;
         const order = selectableSongs.map(entry => entry.id);
         const from = anchorId.current ? order.indexOf(anchorId.current) : -1;
         const to = order.indexOf(song.id);
@@ -373,7 +455,7 @@ export const SongList: React.FC<SongListProps> = ({
     };
     // Escape leaves the selection, Ctrl+A marks every row, as in a file manager
     useEffect(() => {
-        if (!isSelecting) return undefined;
+        if (!isSelecting && selectedIds.size === 0) return undefined;
         const key = (event: KeyboardEvent) => {
             const target = event.target as HTMLElement | null;
             if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
@@ -388,7 +470,7 @@ export const SongList: React.FC<SongListProps> = ({
         };
         window.addEventListener('keydown', key);
         return () => window.removeEventListener('keydown', key);
-    }, [isSelecting, selectableSongs]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [isSelecting, selectedIds.size, selectableSongs]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const [downloading, setDownloading] = useState(false);
     const downloadSelected = async (zip = false) => {
@@ -402,8 +484,12 @@ export const SongList: React.FC<SongListProps> = ({
                 }
             }
         } catch (error) {
-            console.error('Download failed:', error);
-            window.alert(error instanceof Error ? error.message : String(error));
+            console.error('[ERROR] Download failed:', error);
+            window.dispatchEvent(new CustomEvent('yue:toast', { detail: {
+                message: failureStrings[language].songDownload,
+                type: 'error',
+                action: { label: serviceErrorStrings[language].failureReason_technical, detail: error instanceof Error ? error.message : String(error) },
+            } }));
         } finally {
             setDownloading(false);
         }
@@ -418,21 +504,25 @@ export const SongList: React.FC<SongListProps> = ({
             nested={nested}
             isCurrent={currentSong?.id === song.id}
             isSelected={selectedSong?.id === song.id}
-            isSelectionMode={isSelecting}
+            isSelectionMode={Boolean(onDeleteMany || onAddManyToAlbum || onAddManyToPlaylist || onMidiMany)}
+            revealCheckboxes={isSelecting}
             compact={density === 'compact'}
-            isChecked={selectedIds.has(song.id)}
+            isChecked={selectedIds.has(song.id) && (!isCard(song) || (canSelectEnded && isEndedCard(song)))}
+            canSelectEnded={canSelectEnded}
             isLiked={likedSongIds.has(song.id)}
             isPlaying={isPlaying}
             isOwner={ownsSong(user, song)}
             onPlay={play}
             onSelect={() => onSelect(song)}
-            onRowClick={isSelecting && !isCard(song) ? (range) => toggleSelected(song, range) : undefined}
+            // Ended jobs are selectable for cleanup; real song rows still open details.
+            onRowClick={canSelectEnded && isEndedCard(song) ? range => toggleSelected(song, range) : undefined}
             onOpenOriginal={(() => {
                 const original = song.derived ? songsById.get(song.derived.from) : undefined;
                 return original ? () => onSelect(original) : undefined;
             })()}
             onToggleSelect={(range) => toggleSelected(song, range)}
             onToggleLike={() => onToggleLike(song.id)}
+            onHeartMenuOpenChange={holdListWhileMenuOpen}
             onAddToPlaylist={() => onAddToPlaylist(song)}
             onOpenCoverRegen={() => onOpenCoverRegen && onOpenCoverRegen(song)}
             onShowDetails={onShowDetails ? () => onShowDetails(song) : undefined}
@@ -441,23 +531,67 @@ export const SongList: React.FC<SongListProps> = ({
             onNavigateToProfile={onNavigateToProfile}
             onSongUpdate={onSongUpdate}
             // a card can be stopped once the engine has its job
+            generationPaused={generationPaused && song.ditModel === 'yue2-cpp' && !song.jobId?.startsWith('signed-')}
             onCancelJob={(() => {
               const jobId = song.isGenerating ? song.jobId : undefined;
               return jobId ? () => onCancelJob?.(jobId) : undefined;
             })()}
             onResetJob={
-              song.stage === 'cancelled' || song.stage === 'failed'
+              isEndedCard(song)
                 ? () => onResetJob?.(song.jobId || song.id)
                 : undefined
             }
+            onPaidAction={onPaidAction && hasUnsavedAudio(song)
+                ? action => onPaidAction(song.jobId || song.id, action) : undefined}
             onScoreAgain={song.stage === 'failed' && (song.failureCode === 'score_unsingable_strength' || song.failureCode === 'not_audio') && onScoreAgain
                 ? () => onScoreAgain(song.jobId || song.id, song.failureCode === 'not_audio' ? 'again' : 'score-strength')
                 : undefined}
         />
     );
 
+    const renderItem = (item: typeof listItems[number]) => (
+        item.type === 'song' ? (
+            <React.Fragment key={item.song.viewKey ?? item.id}>
+                {renderSong(item.song, () => onPlay(item.song, queue))}
+                {(stemsOf.get(item.song.id)?.length ?? 0) > 0 && (
+                    <div className="pl-[5.5rem]">
+                        <StemsToggle
+                            stems={stemsOf.get(item.song.id) ?? []}
+                            open={openStems.has(item.song.id)}
+                            onToggle={() => toggleStems(item.song.id)}
+                        />
+                        {openStems.has(item.song.id) && (
+                            <div className="mt-1 space-y-2 border-l border-zinc-200 pl-3 dark:border-white/10">
+                                {(stemsOf.get(item.song.id) ?? []).map(stem => renderSong(stem, () => onPlay(stem, [stem]), true))}
+                            </div>
+                        )}
+                    </div>
+                )}
+            </React.Fragment>
+        ) : (
+            <UploadItem
+                key={`upload_${item.id}`}
+                track={item.track}
+                onPlay={(audioUrl, title) => {
+                    onPlay({
+                        id: `upload_${item.id}`,
+                        title,
+                        lyrics: '',
+                        style: 'Upload',
+                        coverUrl: '',
+                        duration: '0:00',
+                        createdAt: item.createdAt,
+                        tags: [],
+                        audioUrl,
+                        isPublic: false,
+                    } as Song);
+                }}
+            />
+        )
+    );
+
     return (
-        <div className={embedded ? 'min-w-0' : 'h-full min-w-0 flex-1 overflow-y-auto bg-white p-4 pb-32 transition-colors duration-300 dark:bg-black sm:p-6'}>
+        <div ref={scrollRef} className={embedded ? 'min-w-0' : 'h-full min-w-0 flex-1 overflow-y-auto bg-white p-4 pb-32 transition-colors duration-300 dark:bg-black sm:p-6'}>
             <div className={embedded ? 'w-full min-w-0' : 'mx-auto w-full min-w-0 max-w-5xl'}> {/* Container constraint */}
 
                 {/* Header */}
@@ -511,6 +645,7 @@ export const SongList: React.FC<SongListProps> = ({
                                     <div className="px-3 py-2 text-[10px] font-bold text-zinc-500 uppercase tracking-wider">
                                         {t('refineBy')}
                                     </div>
+                                    {(activeFilters.size > 0 || searchQuery) && <button type="button" onClick={clearFilters} className="w-full px-4 py-2 text-left text-xs font-semibold text-pink-600 hover:bg-zinc-100 dark:text-pink-300 dark:hover:bg-white/5">{persistentLibraryStrings[language].reset}</button>}
                                     {FILTERS.map(filter => (
                                         <button
                                             key={filter.id}
@@ -561,9 +696,22 @@ export const SongList: React.FC<SongListProps> = ({
                                     : 'bg-zinc-100 dark:bg-suno-panel hover:bg-zinc-200 dark:hover:bg-white/5 border-zinc-200 dark:border-white/10 text-zinc-700 dark:text-white'
                                 }`}
                         >
-                            {t('select')}
+                            {isSelecting ? t('hideCheckboxes') : t('select')}
                         </button>
 
+                        {(activeJobCount > 0 || generationPaused) && onToggleGenerationPause && (
+                            <button
+                                type="button"
+                                onClick={onToggleGenerationPause}
+                                disabled={generationPauseBusy}
+                                aria-pressed={generationPaused}
+                                title={t('generationPauseHint')}
+                                className="border text-xs font-bold px-4 py-2.5 rounded-lg flex items-center gap-2 transition-all select-none border-zinc-300 dark:border-white/20 text-zinc-700 dark:text-zinc-200 hover:border-pink-500 hover:text-pink-500 disabled:opacity-50"
+                            >
+                                {generationPauseBusy ? <Loader2 size={14} className="animate-spin" /> : generationPaused ? <Play size={14} /> : <Pause size={14} />}
+                                {generationPaused ? t('resumeGeneration') : t('pauseGeneration')}
+                            </button>
+                        )}
                         {activeJobCount > 0 && onCancelAll && (
                             <button
                                 onClick={() => {
@@ -594,7 +742,8 @@ export const SongList: React.FC<SongListProps> = ({
                     )}
                 </div>
 
-                {isSelecting && (
+                {isSelecting && selectedSongs.length === 0 && <p role="status" className="sr-only">0 {t('nSelected')}</p>}
+                {selectedSongs.length > 0 && (
                         <div className="sticky top-0 z-30 -mt-4 mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-200 bg-zinc-50/95 px-4 py-3 shadow-lg backdrop-blur-sm dark:border-white/10 dark:bg-zinc-900/95">
                             <div className="flex items-center gap-3 text-sm text-zinc-600 dark:text-zinc-300" role="status">
                                 {selectedSongs.length} {t('nSelected')}
@@ -613,6 +762,18 @@ export const SongList: React.FC<SongListProps> = ({
                                 >
                                     {allSelected ? t('clearAll') : t('selectAll')}
                                 </button>
+                                {!selectedIncludesEnded && <>
+                                {selectedSongs.length === 2 && (
+                                    <SecondaryButton
+                                        disabled={selectedSongs.some(song => !song.audioUrl)}
+                                        title={selectedSongs.some(song => !song.audioUrl) ? t('compareSongGenerating') : undefined}
+                                        onClick={() => window.dispatchEvent(new CustomEvent<CompareRequest>('yue:compare', {
+                                            detail: { a: selectedSongs[0], b: selectedSongs[1] },
+                                        }))}
+                                    >
+                                        {t('compareSongs')}
+                                    </SecondaryButton>
+                                )}
                                 {songActions.queue && (
                                     <>
                                         <button
@@ -634,7 +795,10 @@ export const SongList: React.FC<SongListProps> = ({
                                     </>
                                 )}
                                 <button
-                                    onClick={() => selectedSongs.filter(song => likedSongIds.has(song.id) === allSelectedLiked).forEach(song => onToggleLike(song.id))}
+                                    onClick={() => {
+                                        if (allSelectedLiked) songActions.unlikeSongs?.(selectedSongs.map(song => song.id));
+                                        else selectedSongs.filter(song => !likedSongIds.has(song.id)).forEach(song => onToggleLike(song.id));
+                                    }}
                                     disabled={!selectedSongs.length}
                                     aria-pressed={allSelectedLiked}
                                     className="flex items-center gap-1.5 rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-40 disabled:border-zinc-200 disabled:text-zinc-400 dark:border-white/20 dark:text-zinc-200 dark:hover:bg-white/10 dark:disabled:border-white/10"
@@ -674,6 +838,22 @@ export const SongList: React.FC<SongListProps> = ({
                                         {t('addToPlaylist')}
                                     </button>
                                 )}
+                                {onAddManyToAlbum && (
+                                    <button
+                                        onClick={() => {
+                                            if (!selectedSongs.length) return;
+                                            onAddManyToAlbum(selectedSongs);
+                                        }}
+                                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border ${selectedSongs.length
+                                                ? 'border-zinc-300 dark:border-white/20 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/10'
+                                                : 'border-zinc-200 dark:border-white/10 text-zinc-400 cursor-not-allowed'
+                                            }`}
+                                        disabled={!selectedSongs.length}
+                                    >
+                                        <Disc3 size={14} />
+                                        {t('addToAlbum')}
+                                    </button>
+                                )}
                                 {onMidiMany && (
                                     <button
                                         onClick={() => {
@@ -690,11 +870,13 @@ export const SongList: React.FC<SongListProps> = ({
                                         {t('midiForSelected')}
                                     </button>
                                 )}
-                                <button
+                                </>}
+                                {onDeleteMany && <button
                                     onClick={() => {
                                         if (!selectedSongs.length) return;
+                                        // Keep the checkmarks until the user confirms deletion.
+                                        // Cancelling the confirmation should not throw away their selection.
                                         onDeleteMany?.(selectedSongs);
-                                        leaveSelection();
                                     }}
                                     className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${selectedSongs.length
                                             ? 'border-red-500 text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10'
@@ -702,8 +884,8 @@ export const SongList: React.FC<SongListProps> = ({
                                         }`}
                                     disabled={!selectedSongs.length}
                                 >
-                                    {t('delete')}
-                                </button>
+                                    <Trash2 size={13} className="inline mr-1" />{t('delete')} ({selectedSongs.length})
+                                </button>}
                             </div>
                         </div>
                     )}
@@ -726,7 +908,7 @@ export const SongList: React.FC<SongListProps> = ({
                                 <>
                                     <p className="font-medium">{t('noSongsMatchFilters')}</p>
                                     <button
-                                        onClick={() => { setActiveFilters(new Set()); setSearchQuery(''); }}
+                                        onClick={clearFilters}
                                         className="text-pink-600 dark:text-pink-500 text-sm font-bold hover:underline"
                                     >
                                         {t('clearFilters')}
@@ -735,46 +917,9 @@ export const SongList: React.FC<SongListProps> = ({
                             )}
                         </div>
                     ) : (
-                        listItems.map((item) => (
-                            item.type === 'song' ? (
-                                <React.Fragment key={item.song.viewKey ?? item.id}>
-                                    {renderSong(item.song, () => onPlay(item.song, queue))}
-                                    {(stemsOf.get(item.song.id)?.length ?? 0) > 0 && (
-                                        <div className="pl-[5.5rem]">
-                                            <StemsToggle
-                                                stems={stemsOf.get(item.song.id) ?? []}
-                                                open={openStems.has(item.song.id)}
-                                                onToggle={() => toggleStems(item.song.id)}
-                                            />
-                                            {openStems.has(item.song.id) && (
-                                                <div className="mt-1 space-y-2 border-l border-zinc-200 pl-3 dark:border-white/10">
-                                                    {(stemsOf.get(item.song.id) ?? []).map(stem => renderSong(stem, () => onPlay(stem, [stem]), true))}
-                                                </div>
-                                            )}
-                                        </div>
-                                    )}
-                                </React.Fragment>
-                            ) : (
-                                <UploadItem
-                                    key={`upload_${item.id}`}
-                                    track={item.track}
-                                    onPlay={(audioUrl, title) => {
-                                        onPlay({
-                                            id: `upload_${item.id}`,
-                                            title,
-                                            lyrics: '',
-                                            style: 'Upload',
-                                            coverUrl: '',
-                                            duration: '0:00',
-                                            createdAt: item.createdAt,
-                                            tags: [],
-                                            audioUrl,
-                                            isPublic: false,
-                                        } as Song);
-                                    }}
-                                />
-                            )
-                        ))
+                        windowed
+                            ? <LibraryWindow items={listItems} itemKey={itemKey} renderItem={renderItem} scrollRef={scrollRef} />
+                            : listItems.map(renderItem)
                     )}
                 </div>
             </div> {/* End container */}
@@ -783,10 +928,12 @@ export const SongList: React.FC<SongListProps> = ({
 };
 
 interface SongItemProps {
+    canSelectEnded?: boolean;
     song: Song;
     isCurrent: boolean;
     isSelected: boolean;
     isSelectionMode: boolean;
+    revealCheckboxes?: boolean;
     /** One line per song: small cover, title, length and the main actions. */
     compact?: boolean;
     isChecked: boolean;
@@ -799,15 +946,23 @@ interface SongItemProps {
     onRowClick?: (range: boolean) => void;
     onToggleSelect: (range: boolean) => void;
     onToggleLike: () => void;
+    /** Told when the heart's menu opens or closes, so the list can hold still while it is open. */
+    onHeartMenuOpenChange?: (open: boolean) => void;
     onAddToPlaylist: () => void;
     onOpenCoverRegen?: () => void;
     onShowDetails?: () => void;
     detailsOpen?: boolean;
     onDelete?: () => void;
+    /** Context-menu removal from an album/playlist, not deletion from the library. */
+    collectionId?: string;
+    onRemoveFromCollection?: () => void;
+    removeFromCollectionLabel?: string;
     onNavigateToProfile?: (username: string) => void;
     onSongUpdate?: (updatedSong: Song) => void;
     onCancelJob?: () => void;
+    generationPaused?: boolean;
     onResetJob?: () => void;
+    onPaidAction?: (action: 'recover' | 'wav' | 'discard') => Promise<void>;
     onScoreAgain?: () => void;
     /** Opens the track this one was made from; absent when it is gone. */
     onOpenOriginal?: () => void;
@@ -815,11 +970,53 @@ interface SongItemProps {
     nested?: boolean;
 }
 
+/** Subscribe only after Play. Releasing the element also closes the streaming HTTP response. */
+function JobPreview({ jobId }: { jobId: string }) {
+    const { t, language } = useI18n();
+    const audio = useRef<HTMLAudioElement>(null);
+    const [playing, setPlaying] = useState(false);
+    const label = playing ? t('pause') : recipeText[language].listen;
+    useEffect(() => {
+        const player = audio.current;
+        return () => {
+            if (!player?.hasAttribute('src')) return;
+            player.pause();
+            player.removeAttribute('src');
+            player.load();
+        };
+    }, []);
+    const toggle = () => {
+        const player = audio.current;
+        if (!player) return;
+        if (!player.paused) {
+            player.pause();
+            return;
+        }
+        if (player.error || !player.hasAttribute('src')) player.src = apiUrl(`/v1/music/jobs/${encodeURIComponent(jobId)}/preview`);
+        void player.play().catch(error => {
+            if (error.name !== 'AbortError') window.dispatchEvent(new CustomEvent('yue:toast', {
+                detail: { type: 'error', message: failureStrings[language].playAudio },
+            }));
+        });
+    };
+    return <>
+        <audio ref={audio} preload="none" onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
+            onEnded={() => setPlaying(false)} onError={() => setPlaying(false)} />
+        <button type="button" title={label} aria-label={label} aria-pressed={playing}
+            onClick={event => { event.stopPropagation(); toggle(); }}
+            className="absolute inset-0 flex items-center justify-center text-white hover:bg-black/30 focus-visible:outline focus-visible:outline-2 focus-visible:outline-pink-500">
+            {playing ? <Pause size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" />}
+        </button>
+    </>;
+}
+
 export const SongItem: React.FC<SongItemProps> = ({
     song,
     isCurrent,
     isSelected,
     isSelectionMode,
+    revealCheckboxes = false,
+    canSelectEnded = false,
     compact = false,
     isChecked,
     isLiked,
@@ -830,22 +1027,38 @@ export const SongItem: React.FC<SongItemProps> = ({
     onRowClick,
     onToggleSelect,
     onToggleLike,
+    onHeartMenuOpenChange,
     onAddToPlaylist,
     onOpenCoverRegen,
     onShowDetails,
     detailsOpen = false,
     onDelete,
+    collectionId,
+    onRemoveFromCollection,
+    removeFromCollectionLabel,
     onNavigateToProfile,
     onSongUpdate,
     onCancelJob,
+    generationPaused = false,
     onResetJob,
+    onPaidAction,
     onScoreAgain,
     onOpenOriginal,
     nested = false,
 }) => {
     const { t, language } = useI18n();
     const stemName = useStemName();
+    const selectionDisabled = isCard(song) && !(canSelectEnded && isEndedCard(song));
+    const savedRecipe = songRecipe(song);
     const [showDropdown, setShowDropdown] = useState(false);
+    const [discarding, setDiscarding] = useState(false);
+    const [savingPaid, setSavingPaid] = useState(false);
+    const handlePaid = async (action: 'recover' | 'wav' | 'discard') => {
+        if (!onPaidAction || savingPaid) return;
+        setDiscarding(false);
+        setSavingPaid(true);
+        try { await onPaidAction(action); } finally { setSavingPaid(false); }
+    };
     // the same menu, opened by a right click where the pointer is
     const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
     const [isEditingTitle, setIsEditingTitle] = useState(false);
@@ -925,7 +1138,7 @@ export const SongItem: React.FC<SongItemProps> = ({
                     }
                 }, 0);
             }}
-            className={`group flex min-w-0 items-center gap-2 rounded-lg border transition-all hover:bg-zinc-100 dark:hover:bg-suno-card sm:gap-4 ${compact ? 'px-2 py-1' : 'p-2'} ${isSelected || isChecked ? 'bg-zinc-100 dark:bg-suno-card border-zinc-200 dark:border-white/10' : 'border-transparent bg-transparent'} ${song.audioUrl && !song.isGenerating ? (onRowClick ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing') : ''}`}
+            className={`group flex min-w-0 items-center gap-2 rounded-lg border transition-all hover:bg-zinc-100 dark:hover:bg-suno-card sm:gap-4 ${compact ? 'px-2 py-1' : 'p-2'} ${isSelected || isChecked ? 'bg-zinc-100 dark:bg-suno-card border-zinc-200 dark:border-white/10' : 'border-transparent bg-transparent'} ${onRowClick ? 'cursor-pointer' : song.audioUrl && !song.isGenerating ? 'cursor-grab active:cursor-grabbing' : ''}`}
         >
             {isSelectionMode && (
                 <button
@@ -934,12 +1147,13 @@ export const SongItem: React.FC<SongItemProps> = ({
                         e.stopPropagation();
                         onToggleSelect(e.shiftKey);
                     }}
-                    className={`w-5 h-5 rounded border flex items-center justify-center transition-colors ${isChecked
+                    className={`w-5 h-5 shrink-0 rounded border flex items-center justify-center transition-all ${isChecked || revealCheckboxes ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100'} ${isChecked
                             ? 'bg-pink-600 border-pink-600 text-white'
                             : 'border-zinc-300 dark:border-zinc-600 text-transparent hover:border-zinc-400 dark:hover:border-zinc-500'
-                        } ${isCard(song) ? 'opacity-40 cursor-not-allowed' : ''}`}
-                    disabled={isCard(song)}
+                        } ${selectionDisabled ? 'opacity-40 cursor-not-allowed' : ''}`}
+                    disabled={selectionDisabled}
                     aria-pressed={isChecked}
+                    aria-label={`${isChecked ? 'Deselect' : 'Select'} ${song.title}`}
                 >
                     <Check size={12} strokeWidth={3} className={isChecked ? 'text-white' : 'text-transparent'} />
                 </button>
@@ -959,7 +1173,9 @@ export const SongItem: React.FC<SongItemProps> = ({
                                 </div>
                                 <span className="text-[10px] font-medium text-amber-400 leading-none">#{song.queuePosition}</span>
                             </>
-                        ) : (
+                        ) : song.streaming && song.jobId && song.stage !== 'stageStopping'
+                            ? <JobPreview key={song.jobId} jobId={song.jobId} />
+                            : (
                             /* Generating - Music Waveform Animation */
                             <div className="flex items-end gap-1 h-6">
                                 <div className="w-1 bg-pink-500 rounded-full music-bar-anim" style={{ animationDelay: '0.0s' }}></div>
@@ -1008,13 +1224,7 @@ export const SongItem: React.FC<SongItemProps> = ({
                             />
                         ) : (
                             <h3
-                                className={`min-w-0 font-bold truncate ${compact ? 'text-sm' : 'text-lg'} ${isCurrent ? 'text-pink-600 dark:text-pink-500' : 'text-zinc-900 dark:text-white'} ${isOwner && !song.isGenerating ? 'cursor-pointer hover:underline' : ''}`}
-                                onClick={(e) => {
-                                    if (isOwner && !song.isGenerating) {
-                                        e.stopPropagation();
-                                        startEditingTitle();
-                                    }
-                                }}
+                                className={`min-w-0 font-bold truncate ${compact ? 'text-sm' : 'text-lg'} ${isCurrent ? 'text-pink-600 dark:text-pink-500' : 'text-zinc-900 dark:text-white'}`}
                             >
                                 {song.title || (song.isGenerating ? (song.queuePosition ? t('queued') || "Queued..." : (t(song.stage as TranslationKey) || song.stage || t('creating') || "Creating...")) : t('untitled') || "Untitled")}
                             </h3>
@@ -1023,7 +1233,7 @@ export const SongItem: React.FC<SongItemProps> = ({
                             <button
                                 type="button"
                                 onClick={(e) => { e.stopPropagation(); startEditingTitle(); }}
-                                className="shrink-0 rounded-sm p-1 text-zinc-400 opacity-0 transition-opacity hover:text-black focus-visible:opacity-100 group-hover:opacity-100 dark:hover:text-white"
+                                className="inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-zinc-400 opacity-0 transition-opacity hover:text-black focus-visible:opacity-100 group-hover:opacity-100 dark:hover:text-white"
                                 title={t('renameSong')}
                                 aria-label={t('renameSong')}
                             >
@@ -1048,8 +1258,8 @@ export const SongItem: React.FC<SongItemProps> = ({
                             </button>
                         )}
                         <span
-                          className={`hidden sm:inline-flex shrink-0 items-center justify-center text-[9px] font-bold text-white bg-linear-to-r from-pink-500 to-purple-500 px-1.5 py-0.5 rounded-xs shadow-xs`}
-                          title={song.ditModel === 'openrouter' ? cloudMusicModel(song) || 'OpenRouter' : [
+                          className={`hidden sm:inline-flex shrink-0 items-center justify-center text-[10px] font-bold text-white bg-linear-to-r from-pink-500 to-purple-500 px-1.5 py-0.5 rounded-xs shadow-xs`}
+                          title={savedRecipe ? savedRecipe.label : song.ditModel === 'openrouter' ? cloudMusicModel(song) || 'OpenRouter' : [
                             `DiT: ${song.ditModel || '?'}`,
                             // Only show LM line when a real local model was used
                             // for this track. With run-no-lm.bat or when text was
@@ -1059,35 +1269,35 @@ export const SongItem: React.FC<SongItemProps> = ({
                             song.openrouterModel ? `Text: openrouter (${song.openrouterModel})` : null,
                           ].filter(Boolean).join(' | ')}
                         >
-                            {getProfileBadge(song)}
+                            {savedRecipe?.recipe.variant ?? getProfileBadge(song, language)}
                         </span>
                         {!compact && song.generationTime != null && song.generationTime > 0 && (
-                            <span className="inline-flex items-center gap-0.5 text-[9px] text-zinc-400 dark:text-zinc-500" title={t('generationTime') || 'Generation time'}>
+                            <span className="inline-flex items-center gap-0.5 text-[10px] text-zinc-400 dark:text-zinc-500" title={t('generationTime') || 'Generation time'}>
                                 <Timer size={10} />
                                 {song.generationTime}s
                             </span>
                         )}
                     </div>
                     <div className={`flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400 ${compact ? 'hidden' : 'h-5'}`}>
-                        <span className="truncate">{song.ditModel === 'openrouter' ? cloudMusicModelName(song) || 'OpenRouter'
+                        <span className="truncate">{savedRecipe ? savedRecipe.name : song.ditModel === 'openrouter' ? cloudMusicModelName(song) || 'OpenRouter'
                           : song.ditModel === 'imported-audio' ? t('importedAudio') : nativeMusicEngineName(song.ditModel)}</span>
-                        {song.nativeReplayAvailable && <span title={t('replayAvailable')} className="rounded-sm bg-zinc-200/70 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide dark:bg-white/10">replay</span>}
+                        {song.nativeReplayAvailable && <span title={t('replayAvailable')} className="rounded-sm bg-zinc-200/70 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide dark:bg-white/10">{t('derivedTool_replay')}</span>}
                         {song.cutShort && (song.cutShort === 'length' && song.nativeReplayAvailable && songActions.replay ? (
                             <button
                                 type="button"
                                 title={t('cutShortLength')}
                                 onClick={event => { event.stopPropagation(); songActions.replay?.(song); }}
-                                className="rounded-sm bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-amber-800 hover:bg-amber-200 dark:bg-amber-400/15 dark:text-amber-200"
+                                className="rounded-sm bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-800 hover:bg-amber-200 dark:bg-amber-400/15 dark:text-amber-200"
                             >
                                 {t('cutShort')}
                             </button>
                         ) : (
-                            <span title={t(song.cutShort === 'length' ? 'cutShortLength' : 'cutShortMemory')} className="rounded-sm bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-amber-800 dark:bg-amber-400/15 dark:text-amber-200">
+                            <span title={t(song.cutShort === 'length' ? 'cutShortLength' : 'cutShortMemory')} className="rounded-sm bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-800 dark:bg-amber-400/15 dark:text-amber-200">
                                 {t('cutShort')}
                             </span>
                         ))}
-                        {song.tracksAsked && (
-                            <span title={t('tracksForCardHint').replace('{asked}', String(song.tracksAsked))} className="rounded-sm bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-amber-800 dark:bg-amber-400/15 dark:text-amber-200">
+                        {song.tracksAsked !== undefined && song.tracksAsked > 1 && (
+                            <span title={t('tracksForCardHint').replace('{asked}', String(song.tracksAsked))} className="rounded-sm bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-800 dark:bg-amber-400/15 dark:text-amber-200">
                                 {t('tracksForCard')}
                             </span>
                         )}
@@ -1117,17 +1327,17 @@ export const SongItem: React.FC<SongItemProps> = ({
                     </div>
                 ) : (
                     <div className={compact ? 'flex shrink-0 items-center gap-0.5' : 'flex h-10 items-center gap-1 pt-2'}>
-                        <button
-                            className={`flex items-center gap-1 ${compact ? 'p-2' : 'px-3 py-1.5'} rounded-full hover:bg-white/5 transition-colors ${isLiked ? 'text-pink-600 dark:text-pink-500 bg-pink-100 dark:bg-pink-500/10' : 'text-zinc-400 hover:text-black dark:hover:text-white'}`}
-                            onClick={(e) => { e.stopPropagation(); onToggleLike(); }}
-                            {...named(t('like'))}
-                            aria-pressed={isLiked}
-                        >
-                            <Heart size={16} fill={isLiked ? "currentColor" : "none"} />
-                            {(song.likeCount || 0) > 0 && (
-                                <span className="text-xs font-bold">{song.likeCount}</span>
-                            )}
-                        </button>
+                        {!song.id.startsWith('upload_') && (
+                            <SongHeart
+                                liked={isLiked}
+                                rating={song.rating}
+                                onLike={onToggleLike}
+                                onUnlike={() => songActions.unlikeSongs?.([song.id])}
+                                onRate={rating => songActions.rateSong?.(song.id, rating)}
+                                onOpenChange={onHeartMenuOpenChange}
+                                className={`${compact ? 'p-2' : 'px-3 py-1.5'} rounded-full hover:bg-white/5 transition-colors ${isLiked ? 'text-pink-600 dark:text-pink-500 bg-pink-100 dark:bg-pink-500/10' : 'text-zinc-400 hover:text-black dark:hover:text-white'}`}
+                            />
+                        )}
 
                         {/* Manual cover regeneration — opens CoverRegenModal where the user can
                             pick a model + prompt and either generate via Pollinations or
@@ -1197,14 +1407,24 @@ export const SongItem: React.FC<SongItemProps> = ({
                             <SongDropdownMenu
                                 song={song}
                                 isOpen={showDropdown}
+                                liked={isLiked}
+                                onOpenChange={onHeartMenuOpenChange}
                                 onClose={() => setShowDropdown(false)}
+                                playlistId={collectionId}
+                                onRemoveFromCollection={onRemoveFromCollection}
+                                removeFromCollectionLabel={removeFromCollectionLabel}
                             />
                             {menuAt && (
                                 <SongDropdownMenu
                                     song={song}
                                     isOpen
                                     at={menuAt}
+                                    liked={isLiked}
+                                    onOpenChange={onHeartMenuOpenChange}
                                     onClose={() => setMenuAt(null)}
+                                    playlistId={collectionId}
+                                    onRemoveFromCollection={onRemoveFromCollection}
+                                    removeFromCollectionLabel={removeFromCollectionLabel}
                                 />
                             )}
                         </div>
@@ -1217,18 +1437,35 @@ export const SongItem: React.FC<SongItemProps> = ({
                 {song.isGenerating ? (
                     <div className="flex flex-col items-end gap-0.5">
                         <span className={song.queuePosition ? 'text-amber-500' : 'text-pink-500'}>
-                            {song.queuePosition ? `#${song.queuePosition}` : (t(song.stage as TranslationKey) || song.stage || t('creating') || 'Creating...')}
+                            {generationPaused ? t('generationPaused') : song.queuePosition ? `#${song.queuePosition}` : (t(song.stage as TranslationKey) || song.stage || t('creating') || 'Creating...')}
                         </span>
                         {!song.queuePosition && song.stageDetail && <span className="text-[10px] text-zinc-500">{song.stageDetail}</span>}
+                        {song.ditModel === 'audio.cpp' && isVevoJobSettings(song.generationParams)
+                            && !song.queuePosition && song.stage !== 'stageWaitingInQueue' && song.stage !== 'stageStopping'
+                            && Number.isFinite(song.createdAt.getTime()) && (
+                                <VevoElapsed key={song.jobId ?? song.id} submittedAt={song.createdAt.getTime()} label={t('generationTime')} />
+                        )}
                         {song.memoryShort && <span className="text-[10px] text-amber-500" title={t('cardMemoryShortHint')}>{t('cardMemoryShort')}</span>}
                         {onCancelJob && (
-                            <button
-                                onClick={(e) => { e.stopPropagation(); onCancelJob(); }}
-                                className="text-[10px] text-zinc-500 hover:text-red-400 transition-colors font-sans"
-                            >
-                                {t('cancelGeneration')}
-                            </button>
+                            <CancelWorkButton label={t('cancelGeneration')} disabled={song.stage === 'stageStopping'}
+                                onClick={(e) => { e.stopPropagation(); onCancelJob(); }} />
                         )}
+                    </div>
+                ) : song.stage === 'failed' && onPaidAction ? (
+                    <div className="flex max-w-64 flex-col items-end gap-1 text-xs" onClick={event => event.stopPropagation()}>
+                        <span className="text-right text-amber-800 dark:text-amber-300" title={song.failureDetail}>
+                            {song.failureCode === 'paid_audio_in_memory' ? paidCopy[language].memory : paidCopy[language].pending}
+                        </span>
+                        <div className="flex items-center gap-3">
+                            <button type="button" className="font-semibold hover:underline" disabled={savingPaid}
+                                onClick={() => void handlePaid('recover')}>{paidCopy[language].save}</button>
+                            <button type="button" className="hover:underline" disabled={savingPaid}
+                                onClick={() => void handlePaid('wav')}>WAV ↓</button>
+                            <button type="button" aria-label={t('delete')} disabled={savingPaid}
+                                onClick={() => setDiscarding(true)}><Trash2 size={14} /></button>
+                        </div>
+                        <ConfirmDialog isOpen={discarding} title={t('delete')} message={paidCopy[language].discard}
+                            confirmLabel={t('delete')} onConfirm={() => void handlePaid('discard')} onCancel={() => setDiscarding(false)} />
                     </div>
                 ) : song.stage === 'failed' && onResetJob ? (
                     <div className="flex flex-col items-end gap-0.5">
@@ -1238,16 +1475,17 @@ export const SongItem: React.FC<SongItemProps> = ({
                                 type="button"
                                 title={song.failure}
                                 onClick={(e) => { e.stopPropagation(); onScoreAgain(); }}
-                                className="rounded-sm bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-amber-800 hover:bg-amber-200 dark:bg-amber-400/15 dark:text-amber-200"
+                                className="rounded-sm bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-800 hover:bg-amber-200 dark:bg-amber-400/15 dark:text-amber-200"
                             >
                                 {song.failureCode === 'not_audio' ? t('songAgain') : t('scoreAgainAtOne')}
                             </button>
                         )}
                         <button
                             onClick={(e) => { e.stopPropagation(); onResetJob(); }}
-                            className="text-[10px] text-zinc-500 hover:text-red-400 transition-colors font-sans"
+                            type="button" aria-label={t('removeGeneration')} title={t('removeGeneration')}
+                            className="rounded p-1.5 text-zinc-500 hover:bg-red-500/10 hover:text-red-400 transition-colors"
                         >
-                            {t('removeGeneration')}
+                            <Trash2 size={15} aria-hidden />
                         </button>
                     </div>
                 ) : song.stage === 'cancelled' && onResetJob ? (
@@ -1255,9 +1493,10 @@ export const SongItem: React.FC<SongItemProps> = ({
                         <span className="text-red-400 text-[10px] font-sans" title={song.failure}>{t('generationStopped')}</span>
                         <button
                             onClick={(e) => { e.stopPropagation(); onResetJob(); }}
-                            className="text-[10px] text-red-400 hover:text-red-300 transition-colors font-sans font-bold"
+                            type="button" aria-label={t('removeGeneration')} title={t('removeGeneration')}
+                            className="rounded p-1.5 text-zinc-500 hover:bg-red-500/10 hover:text-red-400 transition-colors"
                         >
-                            {t('removeGeneration')}
+                            <Trash2 size={15} aria-hidden />
                         </button>
                     </div>
                 ) : (

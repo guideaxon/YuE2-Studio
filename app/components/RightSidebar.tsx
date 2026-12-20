@@ -3,15 +3,19 @@ import React, { useState, useEffect } from 'react';
 import { useKaraokeStatus } from '../services/studioQueries';
 import { TRACK_ARTIST } from '../services/studio';
 import { Song } from '../types';
-import { Heart, Share2, Play, Pause, MoreHorizontal, X, Copy, Wand2, MoreVertical, Download, Repeat, Video, Music, Link as LinkIcon, Sparkles, Globe, Lock, Trash2, Edit3, Layers, ChevronDown, ClipboardCopy, Braces, ImagePlus, Loader2, Mic2, FileMusic, Clapperboard } from 'lucide-react';
-import { miDashengDurationStrings, musicSourceStrings } from '../i18n/musicSource';
+import { Share2, Play, Pause, MoreHorizontal, X, Copy, Wand2, MoreVertical, Download, Repeat, Video, Music, Link as LinkIcon, Sparkles, Globe, Lock, Trash2, Edit3, Layers, ChevronDown, ClipboardCopy, Braces, ImagePlus, Loader2, Mic2, FileMusic, Clapperboard } from 'lucide-react';
+import { miDashengDurationStrings, musicSourceStrings, savedSwitch } from '../i18n/musicSource';
+import { songIdStrings } from '../i18n/songMenu';
 import { miDashengModel } from './MiDashengFields';
-import { cloudMusicModel, cloudMusicModelName, mapNativeLibrarySong, setNativeSongNote, renameNativeSong } from '../services/nativeLibrary';
+import { cloudMusicModel, cloudMusicModelName, mapNativeLibrarySong, nativeMusicEngineName, setNativeSongNote, renameNativeSong } from '../services/nativeLibrary';
+import { fieldLabel, songRecipe } from '../services/musicRecipes';
 import { pendingNotes } from '../services/generations';
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../context/I18nContext';
 import { openAudioEditor } from '../services/audioEditor';
 import { SongDropdownMenu } from './SongDropdownMenu';
+import { SongHeart } from './SongHeart';
+import { SoundAnalysis } from './SoundAnalysis';
 import { KaraokeAction } from './KaraokeAction';
 import { KaraokeFile } from './KaraokeFile';
 import { SongCover } from './AlbumCover';
@@ -25,6 +29,10 @@ import { named } from '../services/accessibleName';
 import { exactMoment } from '../services/dates';
 import { lrcToSrt } from '../services/lrc-parser';
 import { isFolded, keepFolded, keptFolded, marksAfter, SONG_PANEL_FOLDED_KEY } from '../services/createFold';
+import { failureStrings } from '../i18n/failures';
+import { serviceErrorStrings } from '../i18n/ruFixServiceErrors';
+import { FailureNote, failureOf, type Failure } from './kit/ErrorNote';
+import { ReasonDetails } from './kit/ReasonDetails';
 
 interface RightSidebarProps {
     song: Song | null;
@@ -35,7 +43,10 @@ interface RightSidebarProps {
     onNavigateToProfile?: (username: string) => void;
     isLiked?: boolean;
     onToggleLike?: (songId: string) => void;
+    onUnlike: (songId: string) => void;
+    onRate: (songId: string, rating: number | null) => void;
     onPlay?: (song: Song) => void;
+    onSoundCue?: (song: Song, seconds: number) => void;
     isPlaying?: boolean;
     currentSong?: Song | null;
 }
@@ -45,7 +56,7 @@ interface RightSidebarProps {
 /// untouched studio shows nothing about it at all.
 /** The original and the processed versions of a track; the chosen one plays everywhere. */
 const SongVersions: React.FC<{ song: Song; onChanged: (song: Song) => void }> = ({ song, onChanged }) => {
-    const { t } = useI18n();
+    const { t, language } = useI18n();
     const [busy, setBusy] = useState<string | null>(null);
     const versions = song.audioVersions ?? [];
     if (versions.length === 0) return null;
@@ -60,7 +71,12 @@ const SongVersions: React.FC<{ song: Song; onChanged: (song: Song) => void }> = 
             onChanged(mapNativeLibrarySong(body));
             window.dispatchEvent(new CustomEvent('yue:library-changed'));
         } catch (problem) {
-            window.dispatchEvent(new CustomEvent('yue:toast', { detail: { message: problem instanceof Error ? problem.message : String(problem), type: 'error' } }));
+            console.error('[ERROR] the version of the song was not changed:', problem);
+            window.dispatchEvent(new CustomEvent('yue:toast', { detail: {
+                message: failureStrings[language].songVersion,
+                type: 'error',
+                action: { label: serviceErrorStrings[language].failureReason_technical, detail: problem instanceof Error ? problem.message : String(problem) },
+            } }));
         } finally {
             setBusy(null);
         }
@@ -103,9 +119,40 @@ const SongVersions: React.FC<{ song: Song; onChanged: (song: Song) => void }> = 
 };
 
 
+function SongIdLine({ id }: { id: string }) {
+    const { t, language } = useI18n();
+    const words = songIdStrings[language];
+    const [result, setResult] = useState<'copied' | 'manual' | null>(null);
+    useEffect(() => {
+        if (result !== 'copied') return;
+        const timer = window.setTimeout(() => setResult(null), 2000);
+        return () => window.clearTimeout(timer);
+    }, [result]);
+    const copy = async () => {
+        try {
+            await navigator.clipboard.writeText(id);
+            setResult('copied');
+        } catch {
+            setResult('manual');
+        }
+    };
+    return (
+        <div className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+            <div className="flex items-center gap-1.5">
+                <span>ID</span>
+                <code className="select-all break-all">{id}</code>
+                <button type="button" {...named(words.copy)} onClick={copy} className="shrink-0 p-1 hover:text-pink-500">
+                    <Copy size={12} aria-hidden />
+                </button>
+            </div>
+            {result && <span role="status">{result === 'copied' ? t('copied') : words.manual}</span>}
+        </div>
+    );
+}
+
 const PARAM_BUTTON = 'flex items-center justify-center gap-2 px-3 py-1.5 rounded-lg bg-zinc-200 dark:bg-white/5 hover:bg-zinc-300 dark:hover:bg-white/10 text-zinc-600 dark:text-zinc-400 text-[11px] font-medium transition-colors';
 
-export const RightSidebar: React.FC<RightSidebarProps> = ({ song, onClose, onOpenCoverRegen, onReuse, onSongUpdate, onNavigateToProfile, isLiked, onToggleLike, onPlay, isPlaying, currentSong }) => {
+export const RightSidebar: React.FC<RightSidebarProps> = ({ song, onClose, onOpenCoverRegen, onReuse, onSongUpdate, onNavigateToProfile, isLiked, onToggleLike, onUnlike, onRate, onPlay, onSoundCue, isPlaying, currentSong }) => {
     const { user } = useAuth();
     const { t, language } = useI18n();
     const adapterLibrary = useAdapterLibrary();
@@ -117,11 +164,24 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ song, onClose, onOpe
     const [copiedLyrics, setCopiedLyrics] = useState(false);
     const [isEditingTitle, setIsEditingTitle] = useState(false);
     const [titleDraft, setTitleDraft] = useState('');
-    const [titleError, setTitleError] = useState<string | null>(null);
+    const [titleError, setTitleError] = useState<{ text: string; detail?: string } | null>(null);
     const [isSavingTitle, setIsSavingTitle] = useState(false);
     const [noteDraft, setNoteDraft] = useState('');
-    const [noteError, setNoteError] = useState<string | null>(null);
+    const [noteError, setNoteError] = useState<Failure | null>(null);
     const [paramsJsonOpen, setParamsJsonOpen] = useState(false);
+
+    useEffect(() => {
+        if (!onClose) return;
+        const close = (event: KeyboardEvent) => {
+            if (event.key !== 'Escape' || event.defaultPrevented) return;
+            const target = event.target as HTMLElement | null;
+            if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+            if (document.querySelector('[role="dialog"][aria-modal="true"], [role="menu"]')) return;
+            onClose();
+        };
+        document.addEventListener('keydown', close);
+        return () => document.removeEventListener('keydown', close);
+    }, [onClose]);
 
     useEffect(() => {
         if (song) {
@@ -155,7 +215,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ song, onClose, onOpe
             setNoteError(null);
             onSongUpdate?.({ ...song, note: updated.note });
         } catch (error) {
-            setNoteError(error instanceof Error ? error.message : String(error));
+            setNoteError(failureOf('songNote', error));
         }
     };
 
@@ -177,7 +237,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ song, onClose, onOpe
         if (!song) return;
         const trimmed = titleDraft.trim();
         if (!trimmed) {
-            setTitleError('Title cannot be empty.');
+            setTitleError({ text: serviceErrorStrings[language].songTitleEmpty });
             return;
         }
         if (trimmed === song.title) {
@@ -191,8 +251,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ song, onClose, onOpe
             onSongUpdate?.(updated);
             setIsEditingTitle(false);
         } catch (err) {
-            const message = err instanceof Error ? err.message : 'Rename failed';
-            setTitleError(message);
+            setTitleError({ text: failureStrings[language].songRename, detail: err instanceof Error ? err.message : String(err) });
         } finally {
             setIsSavingTitle(false);
         }
@@ -326,7 +385,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ song, onClose, onOpe
                                                 {t('cancel')}
                                             </button>
                                             {titleError && (
-                                                <span className="text-xs text-red-500">{titleError}</span>
+                                                <span className="text-xs text-red-500">{titleError.text}{titleError.detail && <ReasonDetails text={titleError.detail} />}</span>
                                             )}
                                         </div>
                                     </div>
@@ -358,6 +417,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ song, onClose, onOpe
                                     song={song}
                                     isOpen={showMenu}
                                     onClose={() => setShowMenu(false)}
+                                    liked={isLiked}
                                 />
                             </div>
                         </div>
@@ -366,11 +426,12 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ song, onClose, onOpe
                             <div className="w-8 h-8 rounded-full bg-linear-to-br from-indigo-500 to-purple-600 flex items-center justify-center text-xs font-bold text-white shadow-xs ring-2 ring-white dark:ring-black">
                                 Y2
                             </div>
-                            <div className="flex flex-col">
+                            <div className="flex min-w-0 flex-col">
                                 <span className="text-sm font-semibold text-zinc-900 dark:text-white">
                                     {song.creator || TRACK_ARTIST}
                                 </span>
                                 <p className="text-xs text-zinc-500">{t('created')} {exactMoment(new Date(song.createdAt), language)}</p>
+                                {!song.isGenerating && song.id && <SongIdLine key={song.id} id={song.id} />}
                             </div>
                         </div>
                     </div>
@@ -427,11 +488,14 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ song, onClose, onOpe
                     {/* Icon Actions Row */}
                     <div className="flex items-center justify-between px-2 py-2">
                         <div className="flex items-center gap-6">
-                            <ActionButton
-                                icon={<Heart size={22} fill={isLiked ? 'currentColor' : 'none'} />}
-                                label={String(song.likeCount || 0)}
-                                active={isLiked}
-                                onClick={() => onToggleLike?.(song.id)}
+                            <SongHeart
+                                liked={Boolean(isLiked)}
+                                rating={song.rating}
+                                onLike={() => onToggleLike?.(song.id)}
+                                onUnlike={() => onUnlike(song.id)}
+                                onRate={rating => onRate(song.id, rating)}
+                                iconSize={22}
+                                className={`${isLiked ? 'text-pink-600 dark:text-pink-500' : 'text-zinc-400'} hover:text-black dark:hover:text-white transition-colors`}
                             />
                         </div>
                         <div className="flex items-center gap-2">
@@ -607,32 +671,47 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ song, onClose, onOpe
                             rows={2}
                             className="w-full resize-y rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-800 placeholder:text-zinc-400 focus:outline-none focus:ring-1 focus:ring-pink-500/40 dark:border-white/10 dark:bg-white/5 dark:text-zinc-200"
                         />
-                        {noteError && <p role="alert" className="mt-1 text-[11px] text-rose-500">{noteError}</p>}
+                        {noteError && <div className="mt-1"><FailureNote compact failure={noteError} /></div>}
                     </PanelBlock>
 
                     {/* Generation parameters, as the engine recorded them. */}
                     {(() => {
                         const p = (song.generationParams || {}) as Record<string, any>;
                         if (!song.generationParams) return null;
+                        const saved = songRecipe(song);
                         const miDasheng = p.music_source?.kind === 'audio_cpp' && p.music_source.model === miDashengModel;
                         const durationLabels = miDashengDurationStrings[language];
                         const seconds = new Intl.NumberFormat(language, { style: 'unit', unit: 'second', maximumFractionDigits: 2 });
                         const cotLabel: Record<string, string> = { full: t('cotFull'), melody: t('cotMelody'), off: t('cotOff') };
                         const paramRows: [string, string | number | undefined][] = [
-                            [musicSourceStrings[language].model, cloudMusicModelName(song)],
+                            [saved ? musicSourceStrings[language].modelFamily : musicSourceStrings[language].model, saved?.label ?? cloudMusicModelName(song)],
                             ['ID', cloudMusicModelName(song) !== cloudMusicModel(song) ? cloudMusicModel(song) : undefined],
                             [t('profile'), song.lmModel || undefined],
                             [(t as unknown as (key: string) => string)('ownModelRow'), typeof p.own_model === 'string' ? p.own_model : undefined],
                             [(t as unknown as (key: string) => string)('kvCacheRow'), typeof p.kv_cache === 'string' ? p.kv_cache.toUpperCase() : undefined],
                             [t('cotMode'), p.cot ? cotLabel[p.cot] ?? p.cot : undefined],
-                            [t('maxDuration'), !miDasheng && song.duration && song.duration !== '0:00' ? song.duration : undefined],
-                            [t('flowSteps'), p.steps],
+                            [saved ? t('duration') : t('maxDuration'), !miDasheng && song.duration && song.duration !== '0:00' ? song.duration : undefined],
+                            [t('flowSteps'), saved?.recipe.fields.some(f => f?.key === 'steps' && f.label) && p.parameters?.steps != null ? undefined : p.steps],
                             ['CFG', typeof p.cfg_scale === 'number' && p.cfg_scale >= 0 ? p.cfg_scale : undefined],
                             [t('lmSeedYue'), p.lm_seed],
                             [t('noiseSeed'), p.seed],
                             [t('outputFormat'), typeof p.output_format === 'string' ? p.output_format.toUpperCase() : undefined],
                             [t('mp3Bitrate'), p.output_format === 'mp3' && p.mp3_bitrate ? `${p.mp3_bitrate} kbps` : undefined],
                         ];
+                        // Use the field names and values recorded at generation time, not
+                        // defaults from a potentially newer catalogue.
+                        if (saved && p.parameters && typeof p.parameters === 'object') {
+                            for (const field of saved.recipe.fields) {
+                                if (!field?.key || !field.label || field.type === 'multiline') continue;
+                                const value = p.parameters[field.key];
+                                if (typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string') {
+                                    const group = field.group && saved.recipe.groups?.[field.group];
+                                    const prefix = field.group ? (group && (group[language] || group.en)) || field.group : '';
+                                    const label = [prefix, fieldLabel(field, language)].filter(Boolean).join(' · ');
+                                    paramRows.push([label, typeof value === 'boolean' ? savedSwitch[language][Number(value)] : String(value)]);
+                                }
+                            }
+                        }
                         if (miDasheng) {
                             paramRows.push(
                                 [durationLabels.requested, typeof p.duration_seconds === 'number'
@@ -677,7 +756,9 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ song, onClose, onOpe
                                 foldedByDefault
                                 actions={
                                     <div className="flex flex-wrap justify-end gap-1.5 min-w-0">
-                                        <span className="text-[11px] px-2 py-0.5 rounded-sm bg-zinc-200 dark:bg-white/10 text-zinc-700 dark:text-zinc-300 font-medium">YuE2</span>
+                                        <span className="text-[11px] px-2 py-0.5 rounded-sm bg-zinc-200 dark:bg-white/10 text-zinc-700 dark:text-zinc-300 font-medium" title={saved?.label}>
+                                            {saved?.name ?? (song.ditModel === 'openrouter' ? 'OpenRouter' : song.ditModel === 'imported-audio' ? t('importedAudio') : nativeMusicEngineName(song.ditModel))}
+                                        </span>
                                         {p.cot && (
                                             <span className="text-[11px] px-2 py-0.5 rounded-sm bg-zinc-200 dark:bg-white/10 text-zinc-600 dark:text-zinc-400">{cotLabel[p.cot] ?? p.cot}</span>
                                         )}
@@ -733,10 +814,11 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ song, onClose, onOpe
                         );
                     })()}
 
-                    {/* Karaoke: make the timings, then the file can be saved. */}
                     <SongVersions song={song} onChanged={(next) => onSongUpdate?.(next)} />
+                    <SoundAnalysis song={song} onCue={onSoundCue} />
 
-                    <KaraokeAction song={song} onDone={(lrc) => onSongUpdate?.({ ...song, lrcContent: lrc })} />
+                    {/* Karaoke: make the timings, then the file can be saved. */}
+                    <KaraokeAction song={song} onDone={(lrc) => onSongUpdate?.({ ...song, lrcContent: lrc })} onSongChange={(next) => onSongUpdate?.(next)} />
                     <KaraokeFile song={song} onDone={(lrc) => onSongUpdate?.({ ...song, lrcContent: lrc })} />
 
                     {/* Download the timings as LRC, or as SRT for video editors that take only that */}
@@ -821,16 +903,6 @@ const PanelBlock: React.FC<{ id: string; title: string; actions?: React.ReactNod
         </div>
     );
 };
-
-const ActionButton: React.FC<{ icon: React.ReactNode; label?: string; active?: boolean; onClick?: () => void }> = ({ icon, label, active, onClick }) => (
-    <button
-        onClick={onClick}
-        className={`flex items-center gap-1.5 ${active ? 'text-pink-600 dark:text-pink-500' : 'text-zinc-400'} hover:text-black dark:hover:text-white transition-colors`}
-    >
-        {icon}
-        {label && <span className="text-xs font-semibold">{label}</span>}
-    </button>
-);
 
 /** The ABC score a track was performed from, engraved, with the way back into the form. */
 const SongScore: React.FC<{ song: Song }> = ({ song }) => {

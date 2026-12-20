@@ -1,12 +1,21 @@
 import { NumberField } from './NumberField';
+import { FIELD_CONTROL, FieldHint, FieldLabel } from './kit/FieldLabel';
+import { Dialog } from './kit/Dialog';
 import { saveFile } from '../services/saveFile';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Check, CheckSquare, ChevronDown, Download, ExternalLink, FolderOpen, Heart, Layers, Loader2, Pencil, Search, Square, Trash2, X } from 'lucide-react';
+import { Check, CheckSquare, ChevronDown, Download, ExternalLink, FileUp, FolderOpen, Heart, Layers, Loader2, Pencil, Search, Square, Trash2, X } from 'lucide-react';
 import { useI18n } from '../context/I18nContext';
 import { poll } from '../services/poll';
+import { MUSIC_CATALOGUE_CHANGED } from '../services/nativeMusicProfiles';
 import { openExternal } from '../services/externalLinks';
 import { ConfirmDialog } from './ConfirmDialog';
 import { TrainingPanel } from './TrainingPanel';
+import { CatalogCard as KitCatalogCard } from './kit/Catalog';
+import { PrimaryButton, SecondaryButton } from './kit/Buttons';
+import { Hint } from './kit/Hint';
+import { WorkProgress } from './WorkProgress';
+import { ErrorNote, FailureNote, failureOf, type Failure } from './kit/ErrorNote';
+import { Notice } from './kit/Notice';
 import {
   AdapterSlot,
   AdapterState,
@@ -14,6 +23,9 @@ import {
   InstalledAdapter,
   OfferedAdapter,
   HubListing,
+  HUB_FAMILIES,
+  type HubFamily,
+  type HubFile,
   HubRepo,
   cancelAdapterDownload,
   hubFiles,
@@ -38,13 +50,11 @@ import {
  */
 
 const CARD = 'rounded-2xl border border-zinc-200 bg-zinc-50 p-4 dark:border-white/10 dark:bg-white/3';
-const CONTROL =
-  'w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-900 outline-hidden focus:border-pink-500 disabled:opacity-50 dark:border-white/10 dark:bg-black/30 dark:text-white';
+const CONTROL = FIELD_CONTROL;
 const OUTLINE =
   'inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-semibold text-zinc-700 hover:border-pink-400 hover:text-pink-600 disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/10 dark:text-zinc-200';
-const PRIMARY =
-  'inline-flex items-center justify-center gap-2 rounded-lg bg-linear-to-r from-orange-500 to-pink-600 px-4 py-2 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50';
 const KIND_ORDER = ['trained', 'quality', 'style', 'artist', 'composition', 'sound', 'slider', 'other'];
+const CATALOGUE_SOURCES = { hugging_face: 'Hugging Face', kaggle: 'Kaggle' } as const;
 
 type Tab = 'installed' | 'catalog' | 'hub' | 'training';
 
@@ -78,10 +88,7 @@ const FamilyNote: React.FC<{ model?: DitFamily | null; current?: DitFamily | nul
   const { t } = useStrings();
   if (!model || model === 'lm' || !current || current === model) return null;
   return (
-    <p className="mt-2 flex items-start gap-1.5 text-[11px] leading-4 text-amber-700 dark:text-amber-300">
-      <AlertTriangle size={12} className="mt-0.5 shrink-0" />
-      {t('adaptersFamilyOther').replace('{model}', familyLabel(model)).replace('{current}', familyLabel(current))}
-    </p>
+    <div className="mt-2"><Notice variant="plain" role={null} text={t('adaptersFamilyOther').replace('{model}', familyLabel(model)).replace('{current}', familyLabel(current))} /></div>
   );
 };
 
@@ -132,40 +139,29 @@ const CatalogCard: React.FC<{
 }> = ({ entry, slots, current, selected, downloading, onToggle }) => {
   const { t, language } = useStrings();
   return (
-    <section className={`${CARD} flex flex-col ${selected ? 'border-pink-400 dark:border-pink-500/60' : ''}`}>
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <p className="truncate text-sm font-semibold text-zinc-900 dark:text-white">{localized(entry.name, language)}</p>
-          <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-zinc-500">
-            <span>{entry.author}{entry.trigger ? ` · ${entry.trigger}` : ''}</span>
-            <Popularity likes={entry.likes} downloads={entry.downloads} />
-          </p>
-        </div>
-        <span className="flex shrink-0 items-center gap-1"><FamilyBadge model={entry.model} current={current} /><KindBadge kind={entry.kind} /></span>
-      </div>
-      <p className="mt-2 flex-1 text-xs leading-5 text-zinc-600 dark:text-zinc-300">{localized(entry.description, language)}</p>
-      <FamilyNote model={entry.model} current={current} />
-      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-        <SlotBadges ids={entry.slots} slots={slots} />
-        <div className="flex items-center gap-2">
-          {entry.page && (
-            <button type="button" onClick={() => openExternal(entry.page!)} className={OUTLINE} title={t('adaptersAuthorPage')}>
-              <ExternalLink size={13} />
-            </button>
-          )}
-          {entry.installed ? (
+    <KitCatalogCard
+      selected={selected}
+      title={localized(entry.name, language)}
+      meta={<>
+        <span>{[entry.author, entry.trigger, ...(entry.sources ?? []).map(source => CATALOGUE_SOURCES[source])].filter(Boolean).join(' · ')}</span>
+        <Popularity likes={entry.likes} downloads={entry.downloads} />
+      </>}
+      badges={<><FamilyBadge model={entry.model} current={current} /><KindBadge kind={entry.kind} /></>}
+      description={localized(entry.description, language)}
+      note={<FamilyNote model={entry.model} current={current} />}
+      footer={<SlotBadges ids={entry.slots} slots={slots} />}
+      page={entry.page} pageLabel={t('adaptersAuthorPage')} onOpenPage={openExternal}
+      action={entry.installed ? (
             <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 dark:text-emerald-400"><Check size={13} />{t('adaptersInstalled')}</span>
           ) : downloading ? (
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-pink-600 dark:text-pink-300"><Loader2 size={13} className="animate-spin" />{t('adaptersDownloading')}</span>
           ) : (
             <button type="button" role="checkbox" aria-checked={selected} onClick={onToggle} className={`${OUTLINE} ${selected ? 'border-pink-400 text-pink-600 dark:border-pink-500/60 dark:text-pink-300' : ''}`}>
               {selected ? <CheckSquare size={13} /> : <Square size={13} />}
-              {megabytes(entry.bytes)}
+              {megabytes(entry.bytes, language)}
             </button>
           )}
-        </div>
-      </div>
-    </section>
+    />
   );
 };
 
@@ -218,7 +214,7 @@ const InstalledCard: React.FC<{
             </p>
           )}
           <p className="mt-1 text-[11px] text-zinc-500">
-            {adapter.author ? `${adapter.author} · ` : ''}{megabytes(adapter.bytes)}
+            {adapter.author ? `${adapter.author} · ` : ''}{megabytes(adapter.bytes, language)}
             {!editing && adapter.trigger ? ` · ${adapter.trigger}` : ''}
           </p>
         </div>
@@ -251,7 +247,7 @@ const InstalledCard: React.FC<{
       {description && <p className="mt-2 text-xs leading-5 text-zinc-600 dark:text-zinc-300">{description}</p>}
       <FamilyNote model={adapter.model} current={current} />
       {adapter.error && (
-        <p className="mt-2 flex items-start gap-1.5 text-xs text-rose-600 dark:text-rose-300"><AlertTriangle size={13} className="mt-0.5 shrink-0" />{t('adaptersBrokenFiles')}: {adapter.error}</p>
+        <div className="mt-2"><ErrorNote compact text={t('adaptersBrokenFiles')} detail={adapter.error} /></div>
       )}
 
       <div className="mt-3"><SlotBadges ids={adapter.slots} slots={slots} /></div>
@@ -297,10 +293,34 @@ const InstalledCard: React.FC<{
  * link pasted straight in. A repository opens into its weight files; the
  * ticked ones download together, each becoming its own adapter.
  */
-const HubPanel: React.FC<{ current?: DitFamily | null; downloading: boolean; onStarted: () => void }> = ({ current, downloading, onStarted }) => {
+type HubProps = { current?: DitFamily | null; downloading: boolean; onStarted: () => void };
+const HubPanel: React.FC<HubProps & { families?: Record<string, string>; sequence?: number }> = ({ families = HUB_FAMILIES, sequence, ...props }) => {
+  const [selected, setFamily] = useState<HubFamily>('yue2-cpp');
+  const ids = Object.keys(families);
+  const family = ids.includes(selected) ? selected : ids[0];
+  if (!family) return null;
+  return (
+    <>
+      <div className="flex flex-wrap gap-2">
+        {ids.map(id => (
+          <button type="button" key={id} aria-pressed={family === id} onClick={() => setFamily(id)}
+            className={`${OUTLINE} aria-pressed:border-pink-500 aria-pressed:bg-pink-500/10 aria-pressed:text-pink-600 dark:aria-pressed:text-pink-300`}>
+            {families[id] || HUB_FAMILIES[id] || id}
+          </button>
+        ))}
+      </div>
+      <HubResults key={JSON.stringify([family, sequence])} family={family} {...props} />
+    </>
+  );
+};
+
+const selectable = (file: HubFile) => !file.installed && !file.built_in && !file.problem && !!file.slots?.length;
+
+const HubResults: React.FC<HubProps & { family: HubFamily }> = ({ family, current, downloading, onStarted }) => {
   const { t } = useStrings();
+  const { language } = useI18n();
   const [query, setQuery] = useState('');
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Failure | null>(null);
   const [repos, setRepos] = useState<HubRepo[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [open, setOpen] = useState<HubListing | null>(null);
@@ -308,54 +328,62 @@ const HubPanel: React.FC<{ current?: DitFamily | null; downloading: boolean; onS
   const [picked, setPicked] = useState<string[]>([]);
   const [starting, setStarting] = useState(false);
 
+  const serial = useRef(0);
   const openRepo = useCallback(async (reference: string) => {
+    const request = ++serial.current;
     setOpening(reference);
+    setOpen(null);
+    setPicked([]);
+    setSearching(false);
     setError(null);
     try {
-      const { listing, file } = await hubFiles(reference);
+      const { listing, file } = await hubFiles(reference, family);
+      if (request !== serial.current) return;
       setOpen(listing);
-      setPicked(file && listing.files.some(entry => entry.path === file && !entry.installed) ? [file] : []);
+      setPicked(file && listing.files.some(entry => entry.path === file && selectable(entry)) ? [file] : []);
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : String(problem));
+      if (request === serial.current) setError(failureOf('hubOpen', problem));
     } finally {
-      setOpening(null);
+      if (request === serial.current) setOpening(null);
     }
-  }, []);
+  }, [family]);
 
   const search = useCallback(async (text: string) => {
-    if (looksLikeHubReference(text)) {
-      await openRepo(text.trim());
-      return;
-    }
+    if (looksLikeHubReference(text)) return openRepo(text.trim());
+    const request = ++serial.current;
+    setOpening(null);
     setSearching(true);
     setError(null);
     try {
-      setRepos(await searchHub(text));
+      const rows = await searchHub(text, family);
+      if (request === serial.current) setRepos(rows);
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : String(problem));
+      if (request === serial.current) setError(failureOf('hubSearch', problem));
     } finally {
-      setSearching(false);
+      if (request === serial.current) setSearching(false);
     }
-  }, [openRepo]);
+  }, [family, openRepo]);
 
-  // searches as the user types or pastes, once the text settles
   useEffect(() => {
+    setOpen(null);
+    setPicked([]);
+    setRepos(null);
     const timer = window.setTimeout(() => void search(query), query ? 400 : 0);
-    return () => window.clearTimeout(timer);
+    return () => { ++serial.current; window.clearTimeout(timer); };
   }, [query, search]);
 
   const files = open?.files ?? [];
-  const chosen = files.filter(file => picked.includes(file.path));
+  const chosen = files.filter(file => selectable(file) && picked.includes(file.path));
   const download = async () => {
-    if (!open) return;
+    if (!open || !chosen.length || starting || downloading) return;
     setStarting(true);
     setError(null);
     try {
-      await installHubAdapters(open.repo, chosen.map(file => file.path));
+      await installHubAdapters(open.repo, chosen.map(file => file.path), family, open.revision);
       setPicked([]);
       onStarted();
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : String(problem));
+      setError(failureOf('loraDownload', problem));
     } finally {
       setStarting(false);
     }
@@ -363,7 +391,7 @@ const HubPanel: React.FC<{ current?: DitFamily | null; downloading: boolean; onS
 
   return (
     <>
-      <p className="text-sm text-zinc-600 dark:text-zinc-400">{t('adaptersHubHint')}</p>
+      <p className="text-sm text-zinc-600 dark:text-zinc-400">{t('adaptersHubHint')}{' '}<Hint text={t('adaptersHubHintMore')} /></p>
       <form onSubmit={event => { event.preventDefault(); void search(query); }} className="relative">
         <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
         <input value={query} onChange={event => setQuery(event.target.value)} placeholder={t('adaptersHubSearch')} aria-label={t('adaptersHubSearch')} className={`${CONTROL} pl-9 pr-9`} />
@@ -373,7 +401,7 @@ const HubPanel: React.FC<{ current?: DitFamily | null; downloading: boolean; onS
           </button>
         )}
       </form>
-      {error && <p role="alert" className="rounded-lg bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300">{error}</p>}
+      {error && <FailureNote failure={error} onClose={() => setError(null)} />}
       {searching && <p className="flex items-center gap-2 text-sm text-zinc-500"><Loader2 size={14} className="animate-spin" />{t('adaptersHubSearching')}</p>}
       {repos && !searching && repos.length === 0 && !open && <p className="text-sm text-zinc-500">{t('adaptersHubEmpty')}</p>}
       <div className="space-y-3">
@@ -401,20 +429,21 @@ const HubPanel: React.FC<{ current?: DitFamily | null; downloading: boolean; onS
                 <div className="mt-3 space-y-1.5 border-t border-zinc-200 pt-3 dark:border-white/10">
                   {files.length === 0 && <p className="text-xs text-zinc-500">{t('adaptersHubNoFiles')}</p>}
                   {/* said once for the repository, the amber size on each file marks which */}
-                  <FamilyNote model={files.find(file => !file.problem && file.model && file.model !== 'lm' && file.model !== current)?.model} current={current} />
+                  {family === 'acestep-cpp' && <FamilyNote model={files.find(file => !file.problem && file.model && file.model !== 'lm' && file.model !== current)?.model} current={current} />}
                   {files.map(file => (
                     <div key={file.path} className="flex items-center justify-between gap-3">
                       <span className="min-w-0 flex-1">
                         <span className="flex min-w-0 items-center gap-1.5">
                           <span className="min-w-0 truncate text-xs text-zinc-700 dark:text-zinc-200" title={file.path}>{file.path}</span>
-                          <FamilyBadge model={file.model} current={current} />
+                          {family === 'acestep-cpp' && <FamilyBadge model={file.model} current={current} />}
+                          {!!file.slots?.length && <span className="shrink-0 text-xs uppercase">{file.slots.join(' + ')}</span>}
                           {file.format && <span className="shrink-0 text-[10px] uppercase text-zinc-400">{file.format}</span>}
                         </span>
                         {file.problem ? (
-                          <span className="mt-0.5 block text-[11px] text-rose-600 dark:text-rose-300">{t('adaptersHubProblem').replace('{problem}', file.problem)}</span>
+                          <span className="mt-0.5 block"><ErrorNote compact text={t('adaptersHubProblem')} detail={file.problem} /></span>
                         ) : file.model === 'lm' ? (
                           <span className="mt-0.5 block text-[11px] text-zinc-500">{t('adaptersHubPlanner')}</span>
-                        ) : !file.model ? (
+                        ) : !file.model && !file.slots?.length ? (
                           <span className="mt-0.5 block text-[11px] text-zinc-500">{t('adaptersHubUnknown')}</span>
                         ) : null}
                       </span>
@@ -427,11 +456,12 @@ const HubPanel: React.FC<{ current?: DitFamily | null; downloading: boolean; onS
                           type="button"
                           role="checkbox"
                           aria-checked={picked.includes(file.path)}
+                          disabled={!selectable(file) || starting}
                           onClick={() => setPicked(current => (current.includes(file.path) ? current.filter(path => path !== file.path) : [...current, file.path]))}
                           className={`${OUTLINE} shrink-0 ${picked.includes(file.path) ? 'border-pink-400 text-pink-600 dark:border-pink-500/60 dark:text-pink-300' : ''}`}
                         >
                           {picked.includes(file.path) ? <CheckSquare size={13} /> : <Square size={13} />}
-                          {megabytes(file.bytes)}
+                          {megabytes(file.bytes, language)}
                         </button>
                       )}
                     </div>
@@ -445,10 +475,10 @@ const HubPanel: React.FC<{ current?: DitFamily | null; downloading: boolean; onS
       </div>
       {!downloading && chosen.length > 0 && (
         <div className="sticky bottom-0 -mx-1 bg-white/90 px-1 py-3 backdrop-blur-sm dark:bg-suno/90">
-          <button type="button" onClick={() => void download()} disabled={starting} className={PRIMARY}>
+          <PrimaryButton onClick={() => void download()} disabled={starting}>
             {starting ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />}
-            {t('adaptersDownloadSelected')} · {chosen.length} · {megabytes(chosen.reduce((sum, file) => sum + file.bytes, 0))}
-          </button>
+            {t('adaptersDownloadSelected')} · {chosen.length} · {megabytes(chosen.reduce((sum, file) => sum + file.bytes, 0), language)}
+          </PrimaryButton>
         </div>
       )}
     </>
@@ -459,25 +489,45 @@ export function AdaptersPage(): React.ReactElement {
   const { t, tt, language } = useStrings();
   const [state, setState] = useState<AdapterState | null>(null);
   const [tab, setTab] = useState<Tab>('installed');
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Failure | null>(null);
   const [importName, setImportName] = useState('');
   const [importing, setImporting] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   const [deleting, setDeleting] = useState<InstalledAdapter | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [starting, setStarting] = useState(false);
   const [catalogQuery, setCatalogQuery] = useState('');
   const [family, setFamily] = useState<DitFamily | 'all'>('all');
   const filePicker = useRef<HTMLInputElement | null>(null);
+  const latestRefresh = useRef(0);
 
   const refresh = useCallback(async () => {
-    setState(await fetchAdapters());
+    const request = ++latestRefresh.current;
+    try {
+      const next = await fetchAdapters();
+      if (latestRefresh.current === request) setState(next);
+    } catch (problem) {
+      if (latestRefresh.current === request) throw problem;
+    }
   }, []);
+
+  useEffect(() => {
+    const applied = () => {
+      setSelected([]);
+      void refresh().catch(problem => setError(failureOf('loraLoad', problem)));
+    };
+    window.addEventListener(MUSIC_CATALOGUE_CHANGED, applied);
+    return () => {
+      ++latestRefresh.current;
+      window.removeEventListener(MUSIC_CATALOGUE_CHANGED, applied);
+    };
+  }, [refresh]);
 
   const downloading = Boolean(state?.download && !state.download.done);
   useEffect(() => {
     let first = true;
     return poll(
-      () => refresh().catch(problem => { if (first) setError(String(problem)); }).finally(() => { first = false; }),
+      () => refresh().catch(problem => { if (first) setError(failureOf('loraLoad', problem)); }).finally(() => { first = false; }),
       downloading ? 1000 : 5000,
     );
   }, [refresh, downloading]);
@@ -519,7 +569,7 @@ export function AdaptersPage(): React.ReactElement {
       window.dispatchEvent(new CustomEvent('yue:adapters-changed'));
       await refresh();
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : String(problem));
+      setError(failureOf('loraImport', problem));
     } finally {
       setImporting(false);
     }
@@ -537,9 +587,10 @@ export function AdaptersPage(): React.ReactElement {
       window.dispatchEvent(new CustomEvent('yue:adapters-changed'));
       await refresh();
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : String(problem));
+      setError(failureOf('loraImport', problem));
     } finally {
       setImporting(false);
+      setImportOpen(false);
       if (filePicker.current) filePicker.current.value = '';
     }
   };
@@ -553,7 +604,7 @@ export function AdaptersPage(): React.ReactElement {
       window.dispatchEvent(new CustomEvent('yue:adapters-changed'));
       await refresh();
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : String(problem));
+      setError(failureOf('loraDelete', problem));
     }
   };
 
@@ -566,7 +617,8 @@ export function AdaptersPage(): React.ReactElement {
   const offered = (state?.catalog ?? [])
     .filter(entry => family === 'all' || entry.model === family)
     .filter(entry => {
-      const text = [localized(entry.name, language), localized(entry.description, language), entry.author ?? '', entry.trigger ?? '', tt(`adapterKind_${entry.kind}`)].join(' ').toLowerCase();
+      const sources = (entry.sources ?? []).map(source => CATALOGUE_SOURCES[source]);
+      const text = [localized(entry.name, language), localized(entry.description, language), entry.author, entry.trigger, tt(`adapterKind_${entry.kind}`), ...sources].join(' ').toLowerCase();
       return words.every(word => text.includes(word));
     })
     .sort((a, b) =>
@@ -589,7 +641,7 @@ export function AdaptersPage(): React.ReactElement {
       setSelected([]);
       await refresh();
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : String(problem));
+      setError(failureOf('loraDownload', problem));
     } finally {
       setStarting(false);
     }
@@ -621,59 +673,60 @@ export function AdaptersPage(): React.ReactElement {
 
         {download && !download.done && (
           <div className={CARD}>
-            <div className="flex items-center justify-between gap-3 text-sm text-zinc-800 dark:text-zinc-200">
-              <span className="inline-flex items-center gap-2"><Loader2 size={14} className="animate-spin text-pink-500" />{t('adaptersDownloading')}</span>
-              <span className="tabular-nums text-xs text-zinc-500">{megabytes(download.downloaded_bytes)} / {megabytes(download.total_bytes)}</span>
-            </div>
-            <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-zinc-200 dark:bg-white/10">
-              <div
-                className="h-full bg-linear-to-r from-orange-500 to-pink-600"
-                style={{ width: `${Math.min(100, (100 * download.downloaded_bytes) / Math.max(1, download.total_bytes))}%` }}
-              />
-            </div>
-            <button type="button" onClick={() => void cancelAdapterDownload()} className={`${OUTLINE} mt-3`}><X size={13} />{t('adaptersCancel')}</button>
+            <WorkProgress label={`${t('adaptersDownloading')} · ${megabytes(download.downloaded_bytes, language)} / ${megabytes(download.total_bytes, language)}`}
+              percent={Math.min(100, Math.floor((100 * download.downloaded_bytes) / Math.max(1, download.total_bytes)))} />
+            <SecondaryButton onClick={() => void cancelAdapterDownload()} className="mt-3"><X size={13} />{t('adaptersCancel')}</SecondaryButton>
           </div>
         )}
         {download?.done && download.error && download.error !== 'cancelled' && (
-          <p role="alert" className="rounded-lg bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300">{download.error}</p>
+          <FailureNote failure={{ key: 'loraDownload', detail: download.error }} />
         )}
 
         {tab === 'installed' && (
           <>
-            <section className={CARD}>
-              <div className="flex items-center gap-2 text-sm font-semibold text-zinc-900 dark:text-white">
-                <FolderOpen size={17} className="text-pink-500" /> {t('adaptersImport')}
-              </div>
-              <p className="mt-2 text-sm text-zinc-600 dark:text-zinc-300">{t('adaptersImportHint')}</p>
-              <div className="mt-3 flex flex-col gap-2 sm:flex-row">
-                <input
-                  value={importName}
-                  onChange={event => setImportName(event.target.value)}
-                  placeholder={t('adaptersImportName')}
-                  aria-label={t('adaptersImportName')}
-                  className={CONTROL}
-                />
-                <button type="button" onClick={() => filePicker.current?.click()} disabled={importing} className={`${PRIMARY} shrink-0`}>
-                  {importing ? <Loader2 size={14} className="animate-spin" /> : <FolderOpen size={14} />}
-                  {importing ? t('adaptersImporting') : t('adaptersImport')}
-                </button>
-                <button type="button" onClick={() => void importFolder()} disabled={importing} className={`${PRIMARY} shrink-0`} title={t('adaptersFolderHint')}>
-                  <FolderOpen size={14} />
-                  {t('adaptersFolder')}
-                </button>
-                <input
-                  ref={filePicker}
-                  type="file"
-                  multiple
-                  accept=".safetensors,.json"
-                  className="hidden"
-                  onChange={event => void importFiles(Array.from(event.target.files ?? []))}
-                />
-              </div>
-            </section>
+            <div className="flex flex-wrap justify-end gap-2">
+              <SecondaryButton onClick={() => setImportOpen(true)} disabled={importing}>
+                {importing ? <Loader2 size={14} className="animate-spin" /> : <FileUp size={14} />}
+                {importing ? t('adaptersImporting') : t('adaptersImport')}
+              </SecondaryButton>
+              <SecondaryButton onClick={() => void importFolder()} disabled={importing}>
+                <FolderOpen size={14} />
+                {t('adaptersFolder')}
+              </SecondaryButton>
+              <input
+                ref={filePicker}
+                type="file"
+                multiple
+                accept=".safetensors,.json"
+                className="hidden"
+                onChange={event => void importFiles(Array.from(event.target.files ?? []))}
+              />
+            </div>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              {t('adaptersFolderHint')}{' '}<Hint text={t('adaptersFolderHintMore')} />
+            </p>
+            {importOpen && (
+              <Dialog title={t('adaptersImport')} closeLabel={t('adaptersCancel')} onClose={() => setImportOpen(false)}>
+                <div className="px-5 py-4">
+                  <label className="block">
+                    <FieldLabel>{t('adaptersImportName')}</FieldLabel>
+                    <FieldHint>{t('adaptersImportHint')}{' '}<Hint text={t('adaptersImportHintMore')} /></FieldHint>
+                    <input
+                      value={importName}
+                      onChange={event => setImportName(event.target.value)}
+                      className={CONTROL}
+                    />
+                  </label>
+                  <PrimaryButton onClick={() => filePicker.current?.click()} disabled={importing} className="mt-4">
+                    <FileUp size={14} />
+                    {t('adaptersImport')}
+                  </PrimaryButton>
+                </div>
+              </Dialog>
+            )}
 
             {state && !state.engine_checked && state.installed.some(adapter => adapter.slots.length === 0) && (
-              <p className="text-xs text-amber-600 dark:text-amber-300">{t('adaptersEngineOff')}</p>
+              <Notice variant="plain" role={null} text={t('adaptersEngineOff')} />
             )}
             {state && state.installed.length === 0 && <p className="text-sm text-zinc-500">{t('adaptersEmpty')}</p>}
             <div className="space-y-3">
@@ -688,7 +741,7 @@ export function AdaptersPage(): React.ReactElement {
                     window.dispatchEvent(new CustomEvent('yue:adapters-changed'));
                     void refresh();
                   }}
-                  onError={setError}
+                  onError={message => setError(failureOf('loraSave', message))}
                 />
               ))}
             </div>
@@ -740,10 +793,10 @@ export function AdaptersPage(): React.ReactElement {
                   {allChosen ? <CheckSquare size={13} /> : <Square size={13} />}
                   {t('adaptersSelectAll')}{missing.length > 0 ? ` · ${missing.length}` : ''}
                 </button>
-                <button type="button" onClick={() => void downloadSelected()} disabled={starting || chosen.length === 0} className={PRIMARY}>
+                <PrimaryButton onClick={() => void downloadSelected()} disabled={starting || chosen.length === 0}>
                   {starting ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />}
-                  {t('adaptersDownloadSelected')}{chosen.length > 0 ? ` · ${chosen.length} · ${megabytes(chosen.reduce((sum, entry) => sum + entry.bytes, 0))}` : ''}
-                </button>
+                  {t('adaptersDownloadSelected')}{chosen.length > 0 ? ` · ${chosen.length} · ${megabytes(chosen.reduce((sum, entry) => sum + entry.bytes, 0), language)}` : ''}
+                </PrimaryButton>
               </div>
             )}
           </>
@@ -751,9 +804,9 @@ export function AdaptersPage(): React.ReactElement {
 
         {tab === 'training' && <TrainingPanel />}
 
-        {tab === 'hub' && <HubPanel current={current} downloading={downloading} onStarted={() => void refresh()} />}
+        {tab === 'hub' && <HubPanel families={state?.hub_families} sequence={state?.catalogue_sequence} current={current} downloading={downloading} onStarted={() => void refresh()} />}
 
-        {error && <p role="alert" className="rounded-lg bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300">{error}</p>}
+        {error && <FailureNote failure={error} onClose={() => setError(null)} />}
       </div>
 
       <ConfirmDialog
