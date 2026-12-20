@@ -4,8 +4,8 @@
 
 This fork (`guideaxon/YuE2-Studio`) tracks `timoncool/YuE2-Studio` (remote `upstream`). This file lists every change we made that upstream does not have, with the date, so a sync can keep them. **Add a row here with the date whenever the fork changes something upstream does not have.**
 
-- **Base:** our changes sit on top of upstream commit `bb6b65df` ("Component catalogue sequence 17: ROSVOT for Audio to MIDI", 2026-11-26). Upstream's `main` had already moved on by the time this file was written (`40a4631d`); the remote has not been fetched yet.
-- **See our changes at any time:** `git log --oneline bb6b65df..HEAD` and `git diff bb6b65df..HEAD --stat`. Rows below that are not committed yet say so.
+- **Base:** last synced with upstream `upstream/main` at `228f54c5` (merged 2026-12-19, merge commit `eca7a941`). The previous base was `bb6b65df` (2026-11-26). Sync rule: only `upstream/main`; see the note at the top. Sync history is in [docs/fork-history.md](docs/fork-history.md).
+- **See our changes at any time:** `git log --oneline upstream/main..HEAD` and `git diff upstream/main..HEAD --stat`. Rows below that are not committed yet say so.
 - **Context and security notes:** [docs/GettingStarted.md](docs/GettingStarted.md).
 
 ## Changes
