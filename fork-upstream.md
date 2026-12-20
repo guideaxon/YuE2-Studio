@@ -1,3 +1,5 @@
+> **Sync rule:** only pull `upstream/main` (the `timoncool/YuE2-Studio` default branch). Do not merge, cherry-pick or fetch other upstream branches, pull requests or other users' forks. Use `git fetch upstream main` and merge `upstream/main` only.
+
 # Fork changes vs upstream
 
 This fork (`guideaxon/YuE2-Studio`) tracks `timoncool/YuE2-Studio` (remote `upstream`). This file lists every change we made that upstream does not have, with the date, so a sync can keep them. **Add a row here with the date whenever the fork changes something upstream does not have.**
